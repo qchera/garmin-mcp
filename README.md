@@ -41,7 +41,9 @@
 
 ## Віддалений доступ (HTTP)
 
-`uv run garmin-mcp --http` запускає той самий сервер через Streamable HTTP (MCP поверх звичайних HTTP-запитів) за адресою `/mcp`. Так його можна додати в Claude як custom connector (власний конектор). План розгортання — спершу Mac власника з Tailscale Funnel (публічна HTTPS-адреса для локального порту), потім віртуальна машина Oracle Cloud Always Free; причини — D8 у [`docs/DECISIONS.md`](docs/DECISIONS.md).
+`uv run garmin-mcp --http` запускає той самий сервер через Streamable HTTP (MCP поверх звичайних HTTP-запитів) за адресою `/mcp`. Так його можна додати в Claude як custom connector (власний конектор). План розгортання — спершу Mac власника з Tailscale Funnel (публічна HTTPS-адреса для локального порту), потім VPS у хмарі; причини — D8 і D9 у [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+Постійне розгортання (етап B) — Docker Compose на VPS Hetzner: контейнер сервера за окремим вузлом Tailscale з Funnel ([`Dockerfile`](Dockerfile), [`deploy/docker/`](deploy/docker/)). Покрокова інструкція — [`docs/deploy/hetzner.md`](docs/deploy/hetzner.md).
 
 > **Увага.** У цьому режимі ваші дані про здоров'я йдуть через інтернет. Доступ захищає лише токен: хто його знає, той читає ваші дані Garmin. Тримайте токен у секреті (менеджер паролів, не git, не скриншоти), а якщо він міг витекти — згенеруйте новий і замініть у сервері та в конекторі.
 

@@ -1,0 +1,29 @@
+// garmin-mcp: fragment for the tailnet policy file (admin console → Access controls).
+// Runbook: docs/deploy/hetzner.md, step 1. D9 in docs/DECISIONS.md.
+//
+// MERGE these entries into the existing sections; do not replace the whole file and do not
+// change any rule about tag:realbaza. The node `garmin-mcp` is a separate tagged device (the
+// Docker sidecar); the server's own node `realbaza` keeps its tag, its rules and no Funnel.
+//
+// No ACL/grant entry is needed for Funnel itself: the Funnel docs list, as the only policy
+// requirement, the `funnel` node attribute below (plus MagicDNS and HTTPS certificates turned on
+// for the tailnet).
+// https://tailscale.com/kb/1223/funnel
+{
+  "tagOwners": {
+    // Who may create devices with this tag (and auth keys that apply it).
+    // autogroup:admin = the tailnet's Owner/Admins. Keep the existing entries (tag:realbaza).
+    "tag:garmin-mcp": ["autogroup:admin"],
+  },
+
+  "nodeAttrs": [
+    // Funnel only for the garmin-mcp node. Do not target autogroup:member or tag:realbaza.
+    {
+      "target": ["tag:garmin-mcp"],
+      "attr": ["funnel"],
+    },
+  ],
+
+  // Nothing to add to "grants"/"acls": a tagged device gets no access to other devices unless a
+  // rule allows it, so garmin-mcp cannot reach realbaza or the owner's devices.
+}

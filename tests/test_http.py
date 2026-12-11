@@ -129,6 +129,18 @@ def test_initialize_with_the_token(client):
     assert body["result"]["serverInfo"]["name"] == "garmin"
 
 
+@pytest.mark.parametrize(
+    "host",
+    # The Funnel name the request arrives with, and the compose service name Tailscale proxies to.
+    ["garmin-mcp.tail0000.ts.net", "garmin-mcp:8000"],
+)
+def test_initialize_accepts_a_non_localhost_host_header(client, host):
+    response = post_mcp(client, INITIALIZE, {**bearer(), "Host": host})
+
+    assert response.status_code == 200
+    assert response.json()["result"]["serverInfo"]["name"] == "garmin"
+
+
 def initialized(client):
     """Initialize, then return the headers for the requests that follow."""
     post_mcp(client, INITIALIZE)

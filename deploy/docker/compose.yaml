@@ -1,0 +1,98 @@
+# garmin-mcp on the Hetzner VPS (stage B, D9). Runbook: docs/deploy/hetzner.md.
+#
+#   docker compose -f deploy/docker/compose.yaml up -d --build
+#
+# Two containers on their own compose bridge network `garmin-mcp` (not `internal`: garmin-mcp
+# needs outbound internet for Garmin), each restartable on its own:
+# - `tailscale`: a separate tailnet node `garmin-mcp` (tag:garmin-mcp) that publishes
+#   https://garmin-mcp.<tailnet>.ts.net through Tailscale Funnel (serve.json) and proxies to
+#   http://garmin-mcp:8000 by compose DNS name. The server's own node `realbaza` and its
+#   tailscaled are not touched.
+# - `garmin-mcp`: the HTTP server, listening on 0.0.0.0:8000 of its own container, i.e. on its
+#   address in the `garmin-mcp` bridge network.
+# Who can reach <container IP>:8000:
+# - containers on other Docker networks (e.g. the site's `realbaza-web`): no, Docker isolates
+#   bridge networks from each other. Never attach this project to `realbaza-web`;
+# - the host itself and host-network processes: yes, through the bridge. Expected: anyone with
+#   host access can read the Garmin token file anyway, and /mcp still needs the bearer token;
+# - the public IP: no. There is no `ports:` at all, so nothing is published and Docker's ufw
+#   bypass (which applies only to published ports) does not apply.
+#
+# No secrets in this file. Secrets live in env files the owner writes, root 600 in a root 700
+# dir: `deploy` is not in the docker group (that is root-equivalent), so compose runs under sudo
+# and its CLI reads env_file as root.
+#   /etc/garmin-mcp/tailscale.env  TS_AUTHKEY
+#   /etc/garmin-mcp/env            GARMIN_MCP_TOKEN, GARMIN_API_IMPERSONATE=1
+
+name: garmin-mcp
+
+services:
+  tailscale:
+    image: tailscale/tailscale:v1.106.4
+    # Container hostname must differ from the `garmin-mcp` service: Docker maps a container's own
+    # hostname to its own IP in /etc/hosts, so `hostname: garmin-mcp` here made serve.json's
+    # http://garmin-mcp:8000 dial this container itself (502). The tailnet name is TS_HOSTNAME.
+    hostname: ts-garmin-mcp
+    env_file:
+      - /etc/garmin-mcp/tailscale.env
+    environment:
+      TS_HOSTNAME: garmin-mcp
+      TS_STATE_DIR: /var/lib/tailscale
+      # Userspace networking (the image's default, set explicitly): no NET_ADMIN, no /dev/net/tun.
+      TS_USERSPACE: "true"
+      # Log in with TS_AUTHKEY only when the state volume has no node yet; restarts reuse the state.
+      TS_AUTH_ONCE: "true"
+      TS_EXTRA_ARGS: --advertise-tags=tag:garmin-mcp
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      # A single-file mount is not re-read on change: after editing serve.json,
+      # `docker compose restart tailscale`.
+      - ./serve.json:/config/serve.json:ro
+    networks:
+      - garmin-mcp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 200
+    restart: unless-stopped
+
+  garmin-mcp:
+    build: ../..
+    image: garmin-mcp:local
+    networks:
+      - garmin-mcp
+    env_file:
+      - /etc/garmin-mcp/env
+    environment:
+      GARMINTOKENS: /data/garminconnect
+      # All interfaces of this container: the compose network and the host (via the bridge),
+      # not other Docker networks, not the public IP (no `ports:`). See the header.
+      GARMIN_MCP_HOST: 0.0.0.0
+      GARMIN_MCP_PORT: "8000"
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      # The only writable path: the library rewrites the token file on every token refresh.
+      # Dir 700 and file 600, owned by 10001:10001; must exist (no auto-create as root).
+      - type: bind
+        source: /var/lib/garmin-mcp/garminconnect
+        target: /data/garminconnect
+        bind:
+          create_host_path: false
+    mem_limit: 256m
+    pids_limit: 128
+    restart: unless-stopped
+
+networks:
+  garmin-mcp:
+    driver: bridge
+
+volumes:
+  tailscale-state:

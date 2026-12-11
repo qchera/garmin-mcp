@@ -1,0 +1,28 @@
+# Build context: only pyproject.toml, uv.lock, README.md, LICENSE and src/ are needed.
+.git
+.gitignore
+.venv
+.idea
+.vscode
+.pytest_cache
+.ruff_cache
+**/__pycache__
+*.pyc
+dist
+build
+*.egg-info
+
+# Secrets and personal data never enter the image or the build context.
+.env
+.env.*
+garmin_tokens.json
+**/garmin_tokens.json
+*.fit
+*.zip
+
+tests
+docs
+deploy
+Dockerfile
+.dockerignore
+CLAUDE.md

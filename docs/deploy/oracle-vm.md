@@ -1,5 +1,7 @@
 # Етап B: сервер на віртуальній машині Oracle Cloud Always Free
 
+> **Відкладено.** Рішенням D9 (12.12.2026) етап B працює на VPS Hetzner — [`hetzner.md`](hetzner.md). Цей документ лишається на випадок, якщо Oracle знадобиться.
+
 Runbook для етапу B з рішення D8 ([`docs/DECISIONS.md`](../DECISIONS.md)): `garmin-mcp --http` працює на VM (віртуальній машині) Oracle Cloud Infrastructure (OCI) з безкоштовного рівня Always Free як сервіс systemd (менеджер служб Linux), а назовні його виводить Tailscale Funnel — так само, як на Mac ([`mac-tailscale.md`](mac-tailscale.md)).
 
 Перевірено за документацією станом на 11.12.2026; чого не вдалося перевірити — позначено **«не перевірено»**. Джерела — в кінці.
