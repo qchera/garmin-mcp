@@ -6,7 +6,8 @@ an MFA code: the server runs without a terminal. Missing or rejected tokens rais
 `GarminAuthRequired`, telling the user to run `garmin-mcp-login` in a terminal.
 
 Tools call Garmin through `call()`, never through the client directly: it turns a token that
-Garmin stops accepting into `GarminAuthRequired` and drops the cached client.
+Garmin stops accepting into `GarminAuthRequired` and drops the cached client, and a rate limit
+into `GarminRateLimited`, and a missing resource (HTTP 404) into `GarminNotFound`.
 """
 
 import logging
@@ -16,7 +17,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from garminconnect import Garmin, GarminConnectAuthenticationError
+from garminconnect import (
+    Garmin,
+    GarminConnectAuthenticationError,
+    GarminConnectNotFoundError,
+    GarminConnectTooManyRequestsError,
+)
 from garminconnect.client import token_file_path
 
 logger = logging.getLogger(__name__)
@@ -38,6 +44,20 @@ class GarminAuthRequired(Exception):
         super().__init__(
             f"{reason} Run `uv run garmin-mcp-login` in a terminal to log in to Garmin Connect."
         )
+
+
+class GarminRateLimited(Exception):
+    """Garmin answered with a rate limit (HTTP 429/427); retrying later may succeed."""
+
+
+class GarminNotFound(Exception):
+    """Garmin has no such resource (HTTP 404), e.g. an activity id that does not exist or belongs
+    to another account. `item` names what was asked for (e.g. "activity id 123"); tools set it,
+    `call()` cannot know it. It never holds Garmin's raw error text."""
+
+    def __init__(self, item: str | None = None) -> None:
+        self.item = item
+        super().__init__(item or "")
 
 
 def token_dir() -> Path:
@@ -138,9 +158,16 @@ def call(fn: str | Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
 
     Raises GarminAuthRequired (chained to the library's error) when Garmin rejects the tokens,
     and drops the cached client so the next call logs in from the token file again.
-    Rate-limit and connection errors propagate unchanged and keep the client.
+    Raises GarminRateLimited (chained) on a rate limit, from the API call or from login, and
+    keeps the client. Raises GarminNotFound (chained) on HTTP 404 from the API call (not from
+    login) and keeps the client. Other connection errors propagate unchanged and keep the client.
     """
-    garmin = get_client()
+    try:
+        garmin = get_client()
+    except GarminConnectTooManyRequestsError as error:
+        logger.warning("Garmin rate limit during login: %s", error)
+        raise GarminRateLimited(str(error)) from error
+    # A 404 during login is not "no such item": it propagates as a connection error.
     try:
         if isinstance(fn, str):
             return getattr(garmin, fn)(*args, **kwargs)
@@ -149,3 +176,8 @@ def call(fn: str | Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         logger.info("Garmin rejected the tokens during an API call")
         _drop_client(garmin)
         raise GarminAuthRequired("Garmin no longer accepts the saved tokens.") from error
+    except GarminConnectTooManyRequestsError as error:
+        logger.warning("Garmin rate limit: %s", error)
+        raise GarminRateLimited(str(error)) from error
+    except GarminConnectNotFoundError as error:
+        raise GarminNotFound() from error

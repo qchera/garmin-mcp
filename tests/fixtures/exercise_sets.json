@@ -1,0 +1,12 @@
+{
+  "activityId": 1000000002,
+  "exerciseSets": [
+    {"exercises": [{"category": "WARM_UP", "name": null, "probability": 100.0}], "duration": 300.5, "repetitionCount": null, "weight": null, "setType": "ACTIVE", "startTime": "2026-01-15T16:30:00.0", "wktStepIndex": 0, "messageIndex": 0, "velocity": null, "power": null},
+    {"exercises": [], "duration": 60.0, "repetitionCount": null, "weight": null, "setType": "REST", "startTime": "2026-01-15T16:35:00.5", "wktStepIndex": 1, "messageIndex": 1},
+    {"exercises": [{"category": "BENCH_PRESS", "name": "INCLINE_DUMBBELL_BENCH_PRESS", "probability": 100.0}], "duration": 42.123, "repetitionCount": 10, "weight": 22500.0, "setType": "ACTIVE", "startTime": "2026-01-15T16:36:00.5", "wktStepIndex": 2, "messageIndex": 2, "velocity": null, "meanVelocity": null},
+    {"exercises": [], "duration": 95.27, "repetitionCount": null, "weight": null, "setType": "REST", "startTime": "2026-01-15T16:36:42.6", "wktStepIndex": 3, "messageIndex": 3},
+    {"exercises": [{"category": "BENCH_PRESS", "name": "INCLINE_DUMBBELL_BENCH_PRESS", "probability": 100.0}], "duration": 40.0, "repetitionCount": 8, "weight": 24999.6, "setType": "ACTIVE", "startTime": "2026-01-15T16:38:17.9", "wktStepIndex": 4, "messageIndex": 4},
+    {"exercises": [{"category": "LATERAL_RAISE", "name": "ONE_ARM_CABLE_LATERAL_RAISE", "probability": 97.5}, {"category": "SHOULDER_PRESS", "name": "DUMBBELL_SHOULDER_PRESS", "probability": 2.5}], "duration": 35.0, "repetitionCount": 12, "weight": 5000.0, "setType": "ACTIVE", "startTime": "2026-01-15T16:39:00.0", "wktStepIndex": 5, "messageIndex": 5},
+    {"exercises": [], "duration": 70.0, "repetitionCount": null, "weight": null, "setType": "REST", "startTime": "2026-01-15T16:39:35.0", "wktStepIndex": 6, "messageIndex": 6}
+  ]
+}

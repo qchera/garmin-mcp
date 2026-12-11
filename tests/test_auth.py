@@ -5,6 +5,7 @@ from conftest import FakeGarmin
 from garminconnect import (
     GarminConnectAuthenticationError,
     GarminConnectConnectionError,
+    GarminConnectNotFoundError,
     GarminConnectTooManyRequestsError,
 )
 from garminconnect.client import token_file_path
@@ -159,21 +160,55 @@ def test_call_maps_auth_error_and_drops_cached_client(token_dir):
     assert len(FakeGarmin.instances) == 2
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        GarminConnectTooManyRequestsError("slow down"),
-        GarminConnectConnectionError("network down"),
-    ],
-)
-def test_call_propagates_rate_limit_and_connection_errors_and_keeps_client(token_dir, error):
+def test_call_maps_rate_limit_and_keeps_client(token_dir):
     write_tokens(token_dir)
+    original = GarminConnectTooManyRequestsError("slow down")
+    FakeGarmin.api_error = original
+
+    with pytest.raises(auth.GarminRateLimited) as excinfo:
+        auth.call("get_stats", "2026-01-01")
+
+    assert excinfo.value.__cause__ is original
+    FakeGarmin.api_error = None
+    auth.call("get_stats", "2026-01-01")
+    assert len(FakeGarmin.instances) == 1
+
+
+def test_call_maps_rate_limit_during_login(token_dir):
+    """get_client() lets the library error through; call() still turns it into the domain one."""
+    write_tokens(token_dir)
+    original = GarminConnectTooManyRequestsError("slow down")
+    FakeGarmin.login_error = original
+
+    with pytest.raises(auth.GarminRateLimited) as excinfo:
+        auth.call("get_stats", "2026-01-01")
+
+    assert excinfo.value.__cause__ is original
+
+
+def test_call_propagates_connection_errors_and_keeps_client(token_dir):
+    write_tokens(token_dir)
+    error = GarminConnectConnectionError("network down")
     FakeGarmin.api_error = error
 
-    with pytest.raises(type(error)) as excinfo:
+    with pytest.raises(GarminConnectConnectionError) as excinfo:
         auth.call("get_stats", "2026-01-01")
 
     assert excinfo.value is error
+    FakeGarmin.api_error = None
+    auth.call("get_stats", "2026-01-01")
+    assert len(FakeGarmin.instances) == 1
+
+
+def test_call_maps_not_found_and_keeps_client(token_dir):
+    write_tokens(token_dir)
+    original = GarminConnectNotFoundError("404 Not Found")
+    FakeGarmin.api_error = original
+
+    with pytest.raises(auth.GarminNotFound) as excinfo:
+        auth.call("get_stats", "2026-01-01")
+
+    assert excinfo.value.__cause__ is original
     FakeGarmin.api_error = None
     auth.call("get_stats", "2026-01-01")
     assert len(FakeGarmin.instances) == 1
@@ -277,3 +312,15 @@ def test_get_client_refuses_inline_token_json_without_login(monkeypatch):
 
     assert "secret" not in str(excinfo.value)
     assert FakeGarmin.instances == []
+
+
+# R2-1: a 404 during login is not "no such item": only the API call's 404 is mapped.
+def test_call_does_not_map_not_found_during_login(token_dir):
+    write_tokens(token_dir)
+    original = GarminConnectNotFoundError("404 Not Found")
+    FakeGarmin.login_error = original
+
+    with pytest.raises(GarminConnectNotFoundError) as excinfo:
+        auth.call("get_stats", "2026-01-01")
+
+    assert excinfo.value is original

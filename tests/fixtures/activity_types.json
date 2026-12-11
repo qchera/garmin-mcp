@@ -1,0 +1,11 @@
+[
+  {"typeId": 1, "typeKey": "running", "parentTypeId": 17, "isHidden": false},
+  {"typeId": 2, "typeKey": "cycling", "parentTypeId": 17, "isHidden": false},
+  {"typeId": 6, "typeKey": "trail_running", "parentTypeId": 1, "isHidden": false},
+  {"typeId": 9, "typeKey": "walking", "parentTypeId": 17, "isHidden": false},
+  {"typeId": 10, "typeKey": "road_biking", "parentTypeId": 2, "isHidden": false},
+  {"typeId": 13, "typeKey": "strength_training", "parentTypeId": 29, "isHidden": false},
+  {"typeId": 18, "typeKey": "treadmill_running", "parentTypeId": 1, "isHidden": false},
+  {"typeId": 25, "typeKey": "indoor_cycling", "parentTypeId": 2, "isHidden": false},
+  {"typeId": 29, "typeKey": "fitness_equipment", "parentTypeId": 17, "isHidden": false}
+]

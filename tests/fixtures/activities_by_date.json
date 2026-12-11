@@ -1,0 +1,62 @@
+[
+  {
+    "activityId": 1000000002,
+    "activityName": "Test Strength",
+    "activityType": {"typeId": 13, "typeKey": "strength_training", "parentTypeId": 29, "isHidden": false},
+    "startTimeLocal": "2026-01-15 18:30:00",
+    "startTimeGMT": "2026-01-15 16:30:00",
+    "duration": 3725.4,
+    "elapsedDuration": 3800.0,
+    "averageHR": 112.0,
+    "maxHR": 158.0,
+    "calories": 410.0,
+    "totalSets": 9,
+    "activeSets": 7,
+    "totalReps": 70,
+    "summarizedExerciseSets": [
+      {"category": "LATERAL_RAISE", "subCategory": "ONE_ARM_CABLE_LATERAL_RAISE", "reps": 30, "volume": 150000, "duration": 300123.45, "sets": 3, "maxWeight": 5000, "distance": 0.0},
+      {"category": "BENCH_PRESS", "subCategory": "INCLINE_DUMBBELL_BENCH_PRESS", "reps": 40, "volume": 880000.0, "duration": 410000.0, "sets": 4, "maxWeight": 22500.0, "distance": 0.0}
+    ],
+    "ownerId": 99999,
+    "ownerDisplayName": "test-display-name",
+    "ownerFullName": "Test Person",
+    "ownerProfileImageUrlSmall": "https://example.com/s.png",
+    "ownerProfileImageUrlMedium": "https://example.com/m.png",
+    "ownerProfileImageUrlLarge": "https://example.com/l.png",
+    "locationName": "Testville",
+    "deviceId": 123456,
+    "userPro": false
+  },
+  {
+    "activityId": 1000000001,
+    "activityName": "Test Run",
+    "activityType": {"typeId": 1, "typeKey": "running", "parentTypeId": 17, "isHidden": false},
+    "startTimeLocal": "2026-01-14 07:05:00",
+    "duration": 1800.04,
+    "averageHR": 145.0,
+    "maxHR": 171.0,
+    "calories": 320.0,
+    "distance": 5000.0,
+    "ownerId": 99999,
+    "ownerDisplayName": "test-display-name",
+    "ownerFullName": "Test Person",
+    "startLatitude": 1.0,
+    "startLongitude": 2.0
+  },
+  {
+    "activityId": 1000000000,
+    "activityName": "Test Strength Earlier",
+    "activityType": {"typeId": 13, "typeKey": "strength_training", "parentTypeId": 29, "isHidden": false},
+    "startTimeLocal": "2026-01-12 19:00:00",
+    "duration": 2400.0,
+    "averageHR": null,
+    "maxHR": null,
+    "calories": 250.0,
+    "totalSets": 4,
+    "activeSets": 4,
+    "totalReps": 32,
+    "summarizedExerciseSets": [],
+    "ownerId": 99999,
+    "ownerFullName": "Test Person"
+  }
+]

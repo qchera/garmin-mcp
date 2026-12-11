@@ -1,0 +1,21 @@
+{
+  "activityId": 1000000002,
+  "activityName": "Test Strength",
+  "userProfileId": 99999,
+  "activityTypeDTO": {"typeId": 13, "typeKey": "strength_training", "parentTypeId": 29, "isHidden": false},
+  "accessControlRuleDTO": {"typeId": 2, "typeKey": "private"},
+  "timeZoneUnitDTO": {"unitKey": "Europe/Testzone"},
+  "metadataDTO": {"deviceApplicationInstallationId": 1, "ownerDisplayName": "test-display-name"},
+  "summaryDTO": {
+    "startTimeLocal": "2026-01-15T18:30:00.0",
+    "startTimeGMT": "2026-01-15T16:30:00.0",
+    "duration": 3725.4,
+    "averageHR": 112.0,
+    "maxHR": 158.0,
+    "calories": 410.0,
+    "totalSets": 9,
+    "activeSets": 7
+  },
+  "ownerFullName": "Test Person",
+  "ownerDisplayName": "test-display-name"
+}

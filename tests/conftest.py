@@ -1,6 +1,8 @@
 """Shared test setup: keep every test away from the real home directory, env and Garmin."""
 
+import json
 import os
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -21,6 +23,32 @@ def isolated_env(tmp_path, monkeypatch):
     for name in ("GARMINTOKENS", "GARMIN_EMAIL", "GARMIN_PASSWORD"):
         monkeypatch.delenv(name, raising=False)
     return home
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def load(name: str):
+    """A synthetic Garmin response from tests/fixtures."""
+    return json.loads((FIXTURES / name).read_text())
+
+
+def personal_values(raw):
+    """Values of the personal fields (`owner*`, `userProfileId`) anywhere in a raw response."""
+    found = []
+
+    def visit(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key.lower().startswith("owner") or key == "userProfileId":
+                    found.append(str(item))
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(raw)
+    return found
 
 
 STALE_TOKENS = '{"di_token": "stale"}'
