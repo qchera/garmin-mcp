@@ -1,0 +1,127 @@
+"""Shared test setup: keep every test away from the real home directory, env and Garmin."""
+
+import os
+from typing import ClassVar
+
+import pytest
+from garminconnect.client import token_file_path
+
+from garmin_mcp import auth, login_cli
+
+EMAIL = "someone@example.com"
+PASSWORD = "fake-password-for-tests"
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path, monkeypatch):
+    """Point HOME at a temp dir and drop Garmin env vars so no test reads real tokens."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("GARMINTOKENS", "GARMIN_EMAIL", "GARMIN_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
+    return home
+
+
+STALE_TOKENS = '{"di_token": "stale"}'
+FRESH_TOKENS = '{"di_token": "fresh"}'
+
+
+def write_token_file(path: str, content: str) -> None:
+    """Write the library's token file for `path` with mode 600."""
+    token_file = token_file_path(path)
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(content)
+
+
+class FakeTokenClient:
+    """Stands in for `Garmin.client` (garminconnect.client.Client); only `dump` is used.
+
+    `dump` writes FRESH_TOKENS to the token file, as the library does; `dump_error` makes it
+    raise instead.
+    """
+
+    dump_error: Exception | None = None
+
+    def __init__(self):
+        self.dump_calls: list[str] = []
+
+    def dump(self, path):
+        self.dump_calls.append(path)
+        if FakeTokenClient.dump_error is not None:
+            raise FakeTokenClient.dump_error
+        write_token_file(path, FRESH_TOKENS)
+
+
+class FakeGarmin:
+    """Stands in for garminconnect.Garmin; records every construction and login.
+
+    Like the library, `login()` without a tokenstore falls back to GARMINTOKENS; each login
+    records the tokenstore it would use. With `saves_tokens`, a login with a tokenstore that has
+    no token file yet writes it with mode 600 (the library's own best-effort dump).
+    `login_error` makes login raise instead. `api_error` makes `get_stats` (a stand-in for any
+    API method) raise.
+    """
+
+    instances: ClassVar[list["FakeGarmin"]] = []
+    login_error: Exception | None = None
+    api_error: Exception | None = None
+    saves_tokens = True
+
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+        self.login_calls: list[tuple] = []
+        self.login_tokenstores: list[str | None] = []
+        self.client = FakeTokenClient()
+        FakeGarmin.instances.append(self)
+
+    def login(self, *args, **kwargs):
+        self.login_calls.append((args, kwargs))
+        tokenstore = (args[0] if args else kwargs.get("tokenstore")) or os.getenv("GARMINTOKENS")
+        self.login_tokenstores.append(tokenstore)
+        if FakeGarmin.login_error is not None:
+            raise FakeGarmin.login_error
+        # Like the library: an existing token file is only loaded, not rewritten.
+        if FakeGarmin.saves_tokens and args and not token_file_path(args[0]).exists():
+            write_token_file(args[0], '{"di_token": "x"}')
+
+    def get_stats(self, *args, **kwargs):
+        if FakeGarmin.api_error is not None:
+            raise FakeGarmin.api_error
+        return {"instance": self, "args": args, "kwargs": kwargs}
+
+    @classmethod
+    def total_login_calls(cls) -> int:
+        return sum(len(g.login_calls) for g in cls.instances)
+
+
+@pytest.fixture(autouse=True)
+def fake_garmin(monkeypatch):
+    """Replace Garmin in both modules and start every test with an empty client cache."""
+    FakeGarmin.instances = []
+    FakeGarmin.login_error = None
+    FakeGarmin.api_error = None
+    FakeGarmin.saves_tokens = True
+    FakeTokenClient.dump_error = None
+    monkeypatch.setattr(auth, "Garmin", FakeGarmin)
+    monkeypatch.setattr(login_cli, "Garmin", FakeGarmin)
+    monkeypatch.setattr(auth, "_client", None)
+    return FakeGarmin
+
+
+@pytest.fixture
+def token_dir(tmp_path, monkeypatch):
+    """GARMINTOKENS pointed at a temp directory that does not exist yet."""
+    directory = tmp_path / "tokens"
+    monkeypatch.setenv("GARMINTOKENS", str(directory))
+    return directory
+
+
+@pytest.fixture
+def credentials_env(monkeypatch):
+    """GARMIN_EMAIL and GARMIN_PASSWORD set, so login_cli does not prompt for them."""
+    monkeypatch.setenv("GARMIN_EMAIL", EMAIL)
+    monkeypatch.setenv("GARMIN_PASSWORD", PASSWORD)
