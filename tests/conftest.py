@@ -21,7 +21,15 @@ def isolated_env(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    for name in ("GARMINTOKENS", "GARMIN_EMAIL", "GARMIN_PASSWORD"):
+    for name in (
+        "GARMINTOKENS",
+        "GARMIN_EMAIL",
+        "GARMIN_PASSWORD",
+        "GARMIN_MCP_TOKEN",
+        "GARMIN_MCP_HOST",
+        "GARMIN_MCP_PORT",
+        "GARMIN_API_IMPERSONATE",
+    ):
         monkeypatch.delenv(name, raising=False)
     return home
 

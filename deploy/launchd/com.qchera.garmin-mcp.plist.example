@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for the garmin-mcp HTTP server (stage A, D8). Runbook: docs/deploy/mac-tailscale.md.
+
+  Copy to ~/Library/LaunchAgents/com.qchera.garmin-mcp.plist (drop ".example").
+  No secrets here: the wrapper script loads them from ~/.config/garmin-mcp/env (mode 600)
+  and then runs
+    /opt/homebrew/bin/uv run --directory <checkout> garmin-mcp --http
+  launchd does not expand "~" or "$HOME", so every path below is absolute.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qchera.garmin-mcp</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/qchera/.config/garmin-mcp/run.sh</string>
+    </array>
+
+    <!-- Start at login and restart whenever the process exits. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- At most one restart per 30 s, e.g. while GARMIN_MCP_TOKEN is missing (exit 2). -->
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <!-- The server logs to stderr; stdout stays almost empty. The directory must exist. -->
+    <key>StandardOutPath</key>
+    <string>/Users/qchera/Library/Logs/garmin-mcp/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/qchera/Library/Logs/garmin-mcp/stderr.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

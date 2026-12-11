@@ -15,6 +15,7 @@ dependencies = [
 [project.scripts]
 garmin-mcp = "garmin_mcp.server:main"
 garmin-mcp-login = "garmin_mcp.login_cli:main"
+garmin-mcp-token = "garmin_mcp.remote:token_main"
 
 [dependency-groups]
 dev = [

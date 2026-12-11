@@ -1,0 +1,44 @@
+# systemd unit for the garmin-mcp HTTP server (stage B, D8). Runbook: docs/deploy/oracle-vm.md.
+#
+# Install as /etc/systemd/system/garmin-mcp.service (drop ".example").
+# Layout it expects:
+#   user garmin-mcp, home /opt/garmin-mcp (system user, no login shell)
+#   code        /opt/garmin-mcp/app             (git clone, `uv sync --frozen` done as garmin-mcp)
+#   Garmin tokens /opt/garmin-mcp/.garminconnect/garmin_tokens.json (dir 700, file 600)
+#   secrets     /etc/garmin-mcp/env             (root:root, 600; read by systemd before it drops to the user)
+# No secrets in this file.
+
+[Unit]
+Description=garmin-mcp (read-only Garmin Connect MCP server over HTTP)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=garmin-mcp
+Group=garmin-mcp
+WorkingDirectory=/opt/garmin-mcp/app
+EnvironmentFile=/etc/garmin-mcp/env
+# Runs the venv entry point directly: no `uv` at run time, so nothing writes a cache or the venv.
+ExecStart=/opt/garmin-mcp/app/.venv/bin/garmin-mcp --http
+Restart=on-failure
+RestartSec=10s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+# The only writable path: the library rewrites the token file on every token refresh.
+ReadWritePaths=/opt/garmin-mcp/.garminconnect
+
+[Install]
+WantedBy=multi-user.target

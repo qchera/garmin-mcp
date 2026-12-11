@@ -1,14 +1,19 @@
-"""MCP server entry point: the `MCPServer` named "garmin" with read-only tools, run over stdio.
+"""MCP server entry point: the `MCPServer` named "garmin" with read-only tools.
+
+`garmin-mcp` runs it over stdio with all tools (`mcp`); `garmin-mcp --http` serves it over
+Streamable HTTP with bearer auth (`remote.py`, D8), without the tools that write files on the
+machine running the server (`TOOLS` entries with `local_only`).
 
 Logging goes to stderr only: stdout is the MCP protocol channel, and anything printed there
 breaks the client connection. `MCPServer()` itself configures the root logger with a stderr
 handler (`mcp.server.mcpserver.utilities.logging.configure_logging`); never `print`.
 """
 
+import argparse
 import functools
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -42,14 +47,12 @@ WRITES_LOCAL_FILE = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
 )
 
-mcp = MCPServer(
-    "garmin",
-    instructions=(
-        "Read-only access to the owner's Garmin Connect data (download_activity_fit only saves "
-        "a file on the owner's computer). Weights are in kg, durations in "
-        "seconds unless a field name says otherwise (duration_min)."
-    ),
+UNITS = "Weights are in kg, durations in seconds unless a field name says otherwise (duration_min)."
+STDIO_INSTRUCTIONS = (
+    "Read-only access to the owner's Garmin Connect data (download_activity_fit only saves "
+    "a file on the owner's computer). " + UNITS
 )
+REMOTE_INSTRUCTIONS = "Read-only access to the owner's Garmin Connect data. " + UNITS
 
 
 def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -167,23 +170,62 @@ max_weight_kg (kg), as Garmin summarizes the session. If nothing matches, the er
 20 exercise names recorded in the range."""
 
 
-def _register(
-    fn: Callable[..., Any], description: str, annotations: ToolAnnotations = READ_ONLY
-) -> None:
-    """Register a tool: always behind `_tool_errors`, read-only unless `annotations` says not."""
-    mcp.tool(description=description, annotations=annotations)(_tool_errors(fn))
+class ToolSpec(NamedTuple):
+    fn: Callable[..., Any]
+    description: str
+    annotations: ToolAnnotations = READ_ONLY
+    # Writes files on the machine running the server: offered over stdio only, never over HTTP
+    # (on a remote server the file would land on the server, not the owner's computer).
+    local_only: bool = False
 
 
-_register(activities.list_activities, LIST_ACTIVITIES_DESCRIPTION)
-_register(activities.get_activity, GET_ACTIVITY_DESCRIPTION)
-_register(activities.download_activity_fit, DOWNLOAD_ACTIVITY_FIT_DESCRIPTION, WRITES_LOCAL_FILE)
-_register(activities.exercise_history, EXERCISE_HISTORY_DESCRIPTION)
-_register(health.get_daily_summary, GET_DAILY_SUMMARY_DESCRIPTION)
-_register(health.get_sleep, GET_SLEEP_DESCRIPTION)
-_register(health.get_hrv, GET_HRV_DESCRIPTION)
-_register(health.get_body_composition, GET_BODY_COMPOSITION_DESCRIPTION)
+TOOLS: tuple[ToolSpec, ...] = (
+    ToolSpec(activities.list_activities, LIST_ACTIVITIES_DESCRIPTION),
+    ToolSpec(activities.get_activity, GET_ACTIVITY_DESCRIPTION),
+    ToolSpec(
+        activities.download_activity_fit,
+        DOWNLOAD_ACTIVITY_FIT_DESCRIPTION,
+        WRITES_LOCAL_FILE,
+        local_only=True,
+    ),
+    ToolSpec(activities.exercise_history, EXERCISE_HISTORY_DESCRIPTION),
+    ToolSpec(health.get_daily_summary, GET_DAILY_SUMMARY_DESCRIPTION),
+    ToolSpec(health.get_sleep, GET_SLEEP_DESCRIPTION),
+    ToolSpec(health.get_hrv, GET_HRV_DESCRIPTION),
+    ToolSpec(health.get_body_composition, GET_BODY_COMPOSITION_DESCRIPTION),
+)
 
 
-def main() -> None:
-    """Run the MCP server over stdio."""
-    mcp.run("stdio")
+def _register(server: MCPServer, spec: ToolSpec) -> None:
+    """Register a tool: always behind `_tool_errors`, read-only unless its spec says not."""
+    server.tool(description=spec.description, annotations=spec.annotations)(_tool_errors(spec.fn))
+
+
+def build_server(*, remote: bool) -> MCPServer:
+    """The "garmin" server with every tool (stdio) or without the `local_only` ones (HTTP)."""
+    server = MCPServer("garmin", instructions=REMOTE_INSTRUCTIONS if remote else STDIO_INSTRUCTIONS)
+    for spec in TOOLS:
+        if not (remote and spec.local_only):
+            _register(server, spec)
+    return server
+
+
+# The stdio server, built at import (tests call its tools directly).
+mcp = build_server(remote=False)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the MCP server: over stdio by default, over Streamable HTTP with `--http`."""
+    parser = argparse.ArgumentParser(prog="garmin-mcp", description="Garmin Connect MCP server")
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help="serve over Streamable HTTP at /mcp with bearer auth (GARMIN_MCP_TOKEN)",
+    )
+    args = parser.parse_args(argv)
+    if args.http:
+        from garmin_mcp import remote
+
+        remote.run()
+    else:
+        mcp.run("stdio")

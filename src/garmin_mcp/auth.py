@@ -26,6 +26,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+import requests
+from curl_cffi import CurlError
+from curl_cffi import requests as cffi_requests
+from curl_cffi.requests import exceptions as cffi_errors
 from garminconnect import (
     Garmin,
     GarminConnectAuthenticationError,
@@ -199,6 +203,7 @@ def get_client() -> Garmin:
         # only costs one extra login later.
         stamp = _file_stamp(token_file)
         garmin = Garmin()
+        apply_api_impersonation(garmin)
         try:
             garmin.login(str(directory))
         except GarminConnectAuthenticationError as error:
@@ -209,6 +214,77 @@ def get_client() -> Garmin:
         _client = garmin
         _client_stamp = stamp
         return garmin
+
+
+IMPERSONATE_ENV = "GARMIN_API_IMPERSONATE"
+# Chrome's TLS fingerprint; cookies discarded like the library's own API session, which rejects
+# every cookie (garminconnect 0.3.22, client/__init__.py: `DefaultCookiePolicy(allowed_domains=
+# [])`) so none collides with the Cookie header of its JWT_WEB fallback.
+IMPERSONATE_OPTIONS: dict[str, Any] = {"impersonate": "chrome", "discard_cookies": True}
+
+
+class _ImpersonatedSession(cffi_requests.Session):
+    """curl_cffi session whose transport failures are `requests`' Timeout/ConnectionError.
+
+    garminconnect 0.3.22 retries only `requests.ConnectionError`/`requests.Timeout`
+    (api/_common.py `_handle_api_errors`, `_has_network_cause`), and curl_cffi 0.17.1's errors
+    subclass neither. Mapped by curl_cffi's base class, not a list: `Session.request` turns every
+    libcurl failure into a `CurlError` subclass (`code2error`), including `HTTPError` and
+    `IncompleteRead` for HTTP/2, HTTP/3 and partial transfers. The session is built without
+    `raise_for_status`, so `request()` never raises for a 4xx/5xx status: garminconnect reads
+    `status_code` itself (client/transport.py `_run_request`).
+
+    The timeout family becomes `requests.exceptions.Timeout`, every other curl error
+    `requests.exceptions.ConnectionError`, chained to the original. curl errors that are also
+    `ValueError` (`InvalidURL`, `InvalidSchema`: a bad request, not the network) and non-curl
+    errors pass unchanged, so they are not retried.
+    """
+
+    def request(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return super().request(*args, **kwargs)
+        except CurlError as error:
+            if isinstance(error, ValueError):
+                raise
+            if isinstance(error, cffi_errors.Timeout):
+                raise requests.exceptions.Timeout(str(error)) from error
+            raise requests.exceptions.ConnectionError(str(error)) from error
+
+
+def _cffi_session() -> Any:
+    return _ImpersonatedSession(**IMPERSONATE_OPTIONS)
+
+
+def apply_api_impersonation(garmin: Garmin) -> None:
+    """With GARMIN_API_IMPERSONATE=1/true, send API calls through curl_cffi as Chrome (D8).
+
+    Garmin can answer API calls from datacenter IPs with 403 because of plain `requests`' TLS
+    fingerprint (python-garminconnect#444). Off by default: the owner's Mac does not need it.
+
+    Relies on a private attribute of garminconnect 0.3.22: `Client._api_session`, the
+    `requests.Session` that `Client._run_request` (client/transport.py) uses for every API call;
+    login's SSO already uses curl_cffi on its own. If a library upgrade removes the attribute,
+    this logs an error and raises RuntimeError instead of silently going back to plain requests.
+    curl_cffi raises its own error classes, not `requests`'; the session re-raises every curl
+    transport failure as `requests.exceptions.Timeout`/`ConnectionError` (chained, see
+    `_ImpersonatedSession`), so the library still retries them with backoff and then wraps them
+    in GarminConnectConnectionError, as with plain requests.
+    """
+    if os.environ.get(IMPERSONATE_ENV, "").strip().lower() not in ("1", "true"):
+        return
+    client = getattr(garmin, "client", None)
+    if not hasattr(client, "_api_session"):
+        logger.error(
+            "%s is on, but garminconnect's Client has no _api_session (the hook was written "
+            "for garminconnect 0.3.22); API impersonation cannot be applied",
+            IMPERSONATE_ENV,
+        )
+        raise RuntimeError(
+            f"{IMPERSONATE_ENV}: garminconnect Client._api_session is missing; "
+            "the impersonation hook needs updating for this library version"
+        )
+    client._api_session = _cffi_session()
+    logger.info("Garmin API calls use curl_cffi with Chrome impersonation")
 
 
 def _drop_client(garmin: Garmin) -> None:
