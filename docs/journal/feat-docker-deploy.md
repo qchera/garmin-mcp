@@ -37,3 +37,26 @@
 | Знахідка | Тест | Статус |
 | --- | --- | --- |
 | На сервері `deploy` не в групі `docker` (`docker stats` → `permission denied … docker.sock`), і власник так і лишає: членство в групі дорівнює root. Runbook припускав членство (команди без `sudo`, файли змінних `root:deploy 750/640` «бо CLI читає їх від `deploy`»). | Не Python — тестом не покривається; перевірка: `grep` по runbook — жодної серверної команди `docker` без `sudo`. На сервері не перевірено (власник виконує сам). | Виправлено: усі команди `docker`/`docker compose` у runbook (кроки 0, 6, 7, 10, 11, діагностика, скорочення `…`) — через `sudo`; файли змінних знову `root:root 700/600` (compose під `sudo` читає їх від root), перевірка `ls`/`sed` кроку 3 — через `sudo`; коментар у `compose.yaml`. |
+
+## Розгортання 12.12.2026
+
+Власник розгорнув на сервері Hetzner за runbook `docs/deploy/hetzner.md`.
+
+| Перевірка | Очікувано | Фактично |
+| --- | --- | --- |
+| `docker compose up -d --build` на сервері | збирається; «кілька хвилин» за runbook | 17 с |
+| `… ps` | `garmin-mcp` `(healthy)` | `healthy` |
+| Сертифікат Funnel | видано після входу вузла | видано за ~37 с |
+| `/health` через вхід Funnel | 200 `{"status":"ok"}` | 200 (з Mac у tailnet — лише через `--resolve` на IP з `dig @1.1.1.1`; звичайний `curl` дав `000`, див. крок 7) |
+| `POST /mcp` без токена | 401 | 401 |
+| `tools/list` з токеном | 7 інструментів | 7 |
+| Конектор у claude.ai | «No sign-in» + заголовок `authorization` за runbook | UI відмовив («To send Authorization, choose 'API key' as the sign-in method»); працює sign-in method **API key**, лише токен, Send as `Authorization: Bearer` — runbook виправлено |
+| Реальні дані в Claude | сон за вчора | дані сну прийшли: Garmin прийняв запити з IP Hetzner з `GARMIN_API_IMPERSONATE=1`; чи працює без impersonate — **не перевірялось** |
+| Логи | без tracebacks і токенів | за секунди після видачі сертифіката — сканери (`/.env`, `/.git/HEAD`, `wp-admin`) → 401, IP контейнера `tailscale` (172.x); очікувано, нотатку і фільтр `grep -vE '" 401$'` додано в runbook |
+
+Ще відкрито:
+
+- перевірка після ребуту сервера (крок 7, «Ребут»);
+- перевірка сайту (`realbaza.com.ua` і таймер `realbaza-update`, крок 7);
+- прибрати `TS_AUTHKEY` з `/etc/garmin-mcp/tailscale.env` (крок 6);
+- нотатка в `realbaza/docs/HOSTING.md` (розділ «Нотатка для репозиторію realbaza»).

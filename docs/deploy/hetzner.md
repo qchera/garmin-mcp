@@ -189,15 +189,17 @@ sudo docker compose -f deploy/docker/compose.yaml logs --tail=50
 
 ## 7. Перевірки
 
-З Mac:
+З Mac. Якщо Mac у tailnet, звичайний `curl https://garmin-mcp.<tailnet>.ts.net/...` дає `000`: MagicDNS веде Mac на tailnet-IP вузла, а політика свідомо не дає учасникам доступу до `tag:garmin-mcp`. Публічний DNS (`dig @1.1.1.1`) повертає IP вхідних вузлів Funnel — тож перевіряйте через них (`--resolve`) або з пристрою поза tailnet. Команди нижче — для zsh (`R` — масив):
 
 ```bash
 URL=https://garmin-mcp.<tailnet>.ts.net
-curl -s -w ' %{http_code}\n' "$URL/health"                         # {"status":"ok"} 200
-curl -s -o /dev/null -w '%{http_code}\n' -X POST "$URL/mcp"        # 401
+IP=$(dig +short garmin-mcp.<tailnet>.ts.net @1.1.1.1 | head -1); R=(--resolve garmin-mcp.<tailnet>.ts.net:443:$IP)
+curl -s -w ' %{http_code}\n' "$URL/health" $R                      # {"status":"ok"} 200
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$URL/mcp" $R     # 401
 
-read -s T                                                           # вставте токен, Enter
-curl -s -X POST "$URL/mcp" \
+read -s T            # окремою командою: вставте токен, Enter; на екрані нічого не з'явиться
+echo ${#T}           # 43
+curl -s -X POST "$URL/mcp" $R \
   -H "Authorization: Bearer $T" \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
@@ -207,20 +209,24 @@ curl -s -X POST "$URL/mcp" \
 unset T                                                             # 7 інструментів
 ```
 
+Доступ з tailnet напряму можна відкрити грантом у політиці — `{"src":["autogroup:member"],"dst":["tag:garmin-mcp"],"ip":["tcp:443"]}`, — але він **не потрібен**: Claude ходить через Funnel, а для перевірок вистачає `--resolve`.
+
 Повна таблиця:
 
 | Перевірка | Як | Очікувано |
 |---|---|---|
-| Health | `curl "$URL/health"` | 200, `{"status":"ok"}` |
-| Без токена | `curl -X POST "$URL/mcp"` | 401 |
+| Health | `curl "$URL/health" $R` | 200, `{"status":"ok"}` |
+| Без токена | `curl -X POST "$URL/mcp" $R` | 401 |
 | Інструменти | `tools/list` вище | 7 (без `download_activity_fit`, D8 п. 5) |
 | Реальні дані | у Claude: «мій сон за вчора» | реальні дані (перевіряє і токени Garmin, і impersonate) |
 | Ззовні tailnet | `curl "$URL/health"` з телефона без Tailscale (мобільний інтернет) | 200 (це Funnel) |
-| Ребут | `sudo reboot`, через ~2 хв `curl "$URL/health"` | знову 200 |
+| Політика перезапуску | `sudo docker inspect -f '{{.Name}} {{.HostConfig.RestartPolicy.Name}}' garmin-mcp-garmin-mcp-1 garmin-mcp-tailscale-1`; `systemctl is-enabled docker` | обидва `unless-stopped`; `enabled` |
+| Ребут | **не робити вручну** — це зупинить і сайт. Дочекатися нічного автоматичного ребуту (unattended-upgrades, 04:00, лише коли оновлення його вимагають), потім `uptime -s` і `curl "$URL/health" $R` | `uptime -s` — після 04:00; знову 200 |
+| Перезапуск лише нашого стеку | `sudo docker compose -f deploy/docker/compose.yaml restart` (не `systemctl restart docker` — той перезапустить і сайт) | обидва знову `Up`, `garmin-mcp` (healthy) |
 | Порт 8000 на хості | на сервері `sudo ss -ltn 'sport = :8000'` і `… ps` (стовпець PORTS) | порожньо: на хост нічого не опубліковано (порт слухає лише всередині контейнера) |
 | Хост → контейнер | на сервері `IP=$(sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $(… ps -q garmin-mcp))`, потім `curl -s -w ' %{http_code}\n' "http://$IP:8000/health"` | 200 — **очікувано**: хост дістається до контейнера через bridge (див. «Як це влаштовано»); `/mcp` без токена — 401 |
 | Мережа сайту → контейнер (необов'язково) | з будь-якого контейнера в мережі `realbaza-web`, де є `curl` чи `wget`: `sudo docker exec <контейнер> wget -qO- -T 5 "http://$IP:8000/health"` (або `curl -m 5 …`) | timeout: інші мережі Docker ізольовані від `garmin-mcp` |
-| Окремий рестарт | `… restart tailscale`, через ~30 с `curl "$URL/health"`; `… ps` | 200; `garmin-mcp` не перезапускався і `(healthy)` |
+| Окремий рестарт | `… restart tailscale`, через ~30 с `curl "$URL/health" $R`; `… ps` | 200; `garmin-mcp` не перезапускався і `(healthy)` |
 | Порт 8000 на публічному IP | з Mac `nc -vz -w 5 <публічний-IP> 8000` | timeout / refused |
 | Сайт | `curl -sI https://realbaza.com.ua \| head -1` | як і раніше (200) |
 | Оновлення сайту | `systemctl list-timers realbaza-update.timer`; `journalctl -u realbaza-update --since "15 min ago" --no-pager \| tail` | таймер іде, запуски без помилок |
@@ -232,16 +238,21 @@ unset T                                                             # 7 інст
 
 claude.ai → **Customize → Connectors → Add custom connector**:
 
-- URL: `https://garmin-mcp.<tailnet>.ts.net/mcp`;
-- Authentication: **No sign-in**;
-- Request header: назва `authorization`, значення `Bearer <токен>` (токен — з менеджера паролів).
+- Server URL: `https://garmin-mcp.<tailnet>.ts.net/mcp`, Name: `Garmin`;
+- Sign-in method: **API key** (Claude показує його як «Detected»);
+- поле API key: лише токен, **без** `Bearer` (токен — з менеджера паролів);
+- **Send as: Authorization: Bearer**;
+- додаткових заголовків не треба.
+
+«No sign-in» + request header `Authorization` не працює: Claude відмовляє з «To send Authorization, choose 'API key' as the sign-in method» (перевірено 12.12.2026).
 
 Конектор акаунта claude.ai працює у веб-версії, мобільному застосунку і Claude Desktop. Якщо лишився конектор етапу A — видаліть його.
 
 **Claude Code (за бажанням).** Якщо Claude Code увійшов з тим самим акаунтом claude.ai, конектор з'являється в ньому сам. Окремо, локально:
 
 ```bash
-read -s T
+read -s T            # окремою командою: вставте токен, Enter; нічого не відображається
+echo ${#T}           # 43
 claude mcp add --transport http garmin https://garmin-mcp.<tailnet>.ts.net/mcp --header "Authorization: Bearer $T"
 unset T
 ```
@@ -270,7 +281,7 @@ sudo docker image prune -f                # прибрати старі шари
 
 1. На Mac: `uv run garmin-mcp-token` → менеджер паролів.
 2. На сервері: `sudo nano /etc/garmin-mcp/env` → новий `GARMIN_MCP_TOKEN`; `sudo docker compose -f deploy/docker/compose.yaml up -d --force-recreate garmin-mcp` (`env_file` читається лише під час створення контейнера, `restart` його не перечитає).
-3. Оновіть заголовок у конекторі (якщо не редагується — видаліть і додайте заново).
+3. Оновіть API key у конекторі (якщо не редагується — видаліть і додайте заново).
 4. Старий токен → 401, новий → 200.
 
 ### Токени Garmin протухли / новий вхід на Mac
@@ -290,6 +301,12 @@ sudo docker compose -f deploy/docker/compose.yaml logs -f garmin-mcp
 sudo docker compose -f deploy/docker/compose.yaml logs --since 1h tailscale
 ```
 
+Уже за секунди після видачі сертифіката в логах `garmin-mcp` з'являються сканери: `/.env`, `/.git/HEAD`, `wp-admin` тощо, усі → 401. Ім'я вузла вони беруть із журналів Certificate Transparency. IP у кожному запиті — контейнера `tailscale` (172.x), а не сканера. Це очікувано. Лише справжній трафік:
+
+```bash
+sudo docker compose -f deploy/docker/compose.yaml logs --since 1h garmin-mcp | grep -vE '" 401$'
+```
+
 ### Діагностика
 
 | Симптом | Причина і що робити |
@@ -297,7 +314,8 @@ sudo docker compose -f deploy/docker/compose.yaml logs --since 1h tailscale
 | `/health` ззовні не відповідає | `… ps`, `… logs tailscale`. Перевірте Machines в адмінці (вузол online?) і `… exec tailscale tailscale funnel status`. |
 | Працює з tailnet, а ззовні — обрив TLS | Відоме для Funnel у контейнері після перепідключення до сервера координації Tailscale (tailscale#21114): `… restart tailscale` (`garmin-mcp` перезапускати не треба: у нього своя мережа). Якщо повторюється — userspace-режим як причину **не перевірено**; запасний варіант: `TS_USERSPACE: "false"`, `cap_add: [NET_ADMIN]`, `devices: [/dev/net/tun:/dev/net/tun]` у сервісі `tailscale`. |
 | Funnel відповідає 502 | `tailscale` не дістає `http://garmin-mcp:8000`: `… ps` (`garmin-mcp` `healthy`?), `… logs garmin-mcp`; обидва сервіси мають бути в мережі `garmin-mcp` (`sudo docker network inspect garmin-mcp_garmin-mcp`); `… exec tailscale getent hosts garmin-mcp` має дати IP контейнера `garmin-mcp`, а не самого `tailscale` (інакше в `tailscale` знову `hostname: garmin-mcp`). |
-| 401 | Немає заголовка або токен інший; після зміни `/etc/garmin-mcp/env` — `up -d --force-recreate garmin-mcp`. |
+| `000` з Mac у tailnet | MagicDNS веде на tailnet-IP вузла, а доступу до `tag:garmin-mcp` в учасників немає (свідомо). Перевіряйте з `--resolve` на IP з `dig @1.1.1.1` (крок 7) або з пристрою поза tailnet. |
+| 401 | Немає заголовка або токен інший (у конекторі — API key без `Bearer`, Send as `Authorization: Bearer`); після зміни `/etc/garmin-mcp/env` — `up -d --force-recreate garmin-mcp`. |
 | `garmin-mcp` перезапускається з кодом 2 | `GARMIN_MCP_TOKEN` відсутній чи коротший за 32 символи — `… logs garmin-mcp`. |
 | `Permission denied` на файлі токенів | `sudo chown -R 10001:10001 /var/lib/garmin-mcp/garminconnect`, тека 700, файл 600. |
 | `up` падає: bind source path does not exist | Не створено `/var/lib/garmin-mcp/garminconnect` — крок 5. |

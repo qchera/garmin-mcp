@@ -123,7 +123,8 @@ URL=https://<mac-name>.<tailnet>.ts.net
 curl -s "$URL/health"                                   # {"status":"ok"}
 curl -s -o /dev/null -w '%{http_code}\n' -X POST "$URL/mcp"   # 401 (без токена)
 
-read -s T                                               # вставте токен; не потрапить в історію
+read -s T                                               # окремо: вставте токен, Enter; нічого не відображається
+echo ${#T}                                              # 43
 curl -s -X POST "$URL/mcp" \
   -H "Authorization: Bearer $T" \
   -H 'Content-Type: application/json' \
@@ -136,11 +137,13 @@ unset T                                                 # 200 і JSON з serverI
 
 1. Claude (веб або Desktop) → **Customize → Connectors** → **+ Add** → **Add custom connector**. (Team/Enterprise: це робить Owner у **Organization settings → Connectors**.)
 2. Name: `Garmin`. URL: `https://<mac-name>.<tailnet>.ts.net/mcp` — з `/mcp` на кінці.
-3. Authentication: **No sign-in** (OAuth сервер не має).
-4. **Request headers**: назва `authorization` (є у списку), значення `Bearer <токен>` — Claude надсилає значення як є, тож слово `Bearer` і пробіл вводите самі. Якщо діалог показує поле **Send as** з варіантом «Authorization: Bearer» — тоді вводите лише токен. Позначте **Required**.
+3. Sign-in method: **API key** (Claude показує його як «Detected»).
+4. Поле API key: лише токен, **без** `Bearer`. **Send as: Authorization: Bearer**. Додаткових заголовків не треба.
 5. **Add**. Увімкніть конектор у чаті або в проєкті «Health».
 
-План: custom connectors і request headers доступні на Free, Pro, Max, Ultra, Team, Enterprise; на Free — **лише один** custom connector. Pro не обов'язковий.
+Варіант «No sign-in» + request header `Authorization` не працює: Claude відмовляє з «To send Authorization, choose 'API key' as the sign-in method» (перевірено 12.12.2026 на розгортанні Hetzner).
+
+План: custom connectors доступні на Free, Pro, Max, Ultra, Team, Enterprise; на Free — **лише один** custom connector. Pro не обов'язковий.
 
 ## Обслуговування
 
@@ -148,7 +151,7 @@ unset T                                                 # 200 і JSON з serverI
 
 1. `uv run garmin-mcp-token` → новий рядок у менеджер паролів.
 2. Замініть `GARMIN_MCP_TOKEN` у `~/.config/garmin-mcp/env`, перезапустіть: `launchctl kickstart -k gui/$(id -u)/com.qchera.garmin-mcp`.
-3. Оновіть заголовок у конекторі. Claude не показує збережене значення; за стороннім описом, налаштування автентифікації після збереження не редагуються — тоді видаліть конектор і додайте заново (**не перевірено** в офіційній документації).
+3. Оновіть API key у конекторі. Claude не показує збережене значення; за стороннім описом, налаштування автентифікації після збереження не редагуються — тоді видаліть конектор і додайте заново (**не перевірено** в офіційній документації).
 4. Перевірте: старий токен → 401, новий → 200.
 
 ### Оновлення коду
@@ -183,7 +186,7 @@ launchctl print gui/$(id -u)/com.qchera.garmin-mcp | grep -E 'state|last exit'
 | Симптом | Причина і що робити |
 |---|---|
 | `/health` ззовні не відповідає | Mac спить, сервіс не запущений (`launchctl print …`) або Funnel вимкнено (`tailscale funnel status`). Свіжа адреса `*.ts.net` може з'явитися в DNS не одразу. |
-| 401 | Немає заголовка або токен інший: перевірте `Bearer ` з пробілом у конекторі і значення в `env`; після зміни `env` — перезапуск. |
+| 401 | Немає заголовка або токен інший: у конекторі — API key без `Bearer`, Send as `Authorization: Bearer`; перевірте значення в `env`; після зміни `env` — перезапуск. |
 | Сервіс щоразу виходить з кодом 2 | `GARMIN_MCP_TOKEN` немає або коротший за 32 символи, чи неправильний порт; текст — у `stderr.log`. |
 | Інструмент: «run garmin-mcp-login» | Токени Garmin відсутні або прострочені. У терміналі на Mac: `uv run garmin-mcp-login` (пароль і MFA). Сервер підхопить новий файл сам, без перезапуску. |
 | Garmin 403 | На домашньому IP малоймовірно. Якщо буде — додайте `GARMIN_API_IMPERSONATE=1` в `env` і перезапустіть. |
@@ -200,5 +203,5 @@ launchctl print gui/$(id -u)/com.qchera.garmin-mcp | grep -E 'state|last exit'
 - Команда `tailscale funnel`, `--bg`, поведінка після перезавантаження: https://tailscale.com/kb/1311/tailscale-funnel
 - Варіанти Tailscale для macOS (таблиця, рядок Funnel): https://tailscale.com/kb/1065/macos-variants
 - Custom connectors, плани, ліміт для Free: https://support.claude.com/en/articles/11175166-about-custom-connectors-remote-mcp-servers
-- Request headers (No sign-in, `authorization`, значення як є, Required, до 4 заголовків): https://claude.com/docs/connectors/custom/remote-mcp
+- Request headers (No sign-in, значення як є, Required, до 4 заголовків; для `Authorization` UI вимагає sign-in method «API key» — крок 7): https://claude.com/docs/connectors/custom/remote-mcp
 - Сторонній опис («auth settings не редагуються після збереження»): https://www.scrapeless.com/en/blog/claude-ai-scrapeless-connector

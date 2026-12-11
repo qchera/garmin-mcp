@@ -53,7 +53,7 @@
    - `GARMIN_MCP_HOST` і `GARMIN_MCP_PORT` — адреса і порт (типово `127.0.0.1` і `8000`);
    - `GARMIN_API_IMPERSONATE=1` — лише якщо Garmin відповідає 403 на сервері в дата-центрі: тоді запити до API йдуть через `curl_cffi` з TLS-відбитком Chrome.
 3. Запустіть: `uv run garmin-mcp --http`. Перевірка: `curl http://127.0.0.1:8000/health` → `{"status":"ok"}` (ця адреса працює без токена і жодних даних не віддає).
-4. У Claude: Customize → Connectors → Add custom connector. URL — публічна HTTPS-адреса сервера з `/mcp` на кінці; Authentication — «No sign-in»; далі додайте заголовок запиту (request header) з назвою `authorization` і значенням `Bearer <ваш токен>`. Заголовки запиту працюють на всіх планах; на Free можна додати один custom connector.
+4. У Claude: Customize → Connectors → Add custom connector. URL — публічна HTTPS-адреса сервера з `/mcp` на кінці; спосіб входу (sign-in method) — **API key**; у поле ключа — лише токен, без `Bearer`; **Send as** — `Authorization: Bearer`; додаткових заголовків не треба. Заголовок з назвою `Authorization` через «No sign-in» Claude не приймає («To send Authorization, choose 'API key' as the sign-in method»; перевірено 12.12.2026). На Free можна додати один custom connector.
 
 Сервер у цьому режимі сам у Garmin не входить: токени Garmin створюються на Mac через `garmin-mcp-login` і копіюються на сервер (у `GARMINTOKENS`). Інструмент `download_activity_fit` через HTTP недоступний — він записав би файл на сервер, а не на ваш комп'ютер; решта 7 інструментів ті самі.
 
