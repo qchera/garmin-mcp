@@ -14,20 +14,39 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from garmin_mcp.auth import GarminAuthRequired, GarminNotFound, GarminRateLimited
-from garmin_mcp.tools import InvalidArgument, activities
+from garmin_mcp.auth import (
+    GarminAuthRequired,
+    GarminLoginFailed,
+    GarminNoDisplayName,
+    GarminNotFound,
+    GarminProfileUnavailable,
+    GarminRateLimited,
+)
+from garmin_mcp.tools import InvalidArgument, activities, health
 
 logger = logging.getLogger(__name__)
 
 RATE_LIMIT_MESSAGE = "Garmin rate limit reached, try again in a few minutes"
 NOT_FOUND_MESSAGE = "Garmin has no such item"
+LOGIN_FAILED_MESSAGE = "Could not reach Garmin to log in, try again in a few minutes"
+PROFILE_UNAVAILABLE_MESSAGE = (
+    "Garmin could not load your profile, try again in a few minutes; if it keeps failing, "
+    "run `uv run garmin-mcp-login`"
+)
+NO_DISPLAY_NAME_MESSAGE = "Garmin account has no display name; set one in Garmin Connect"
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+# Writes a file on the owner's computer, changes nothing in Garmin; the same call rewrites the
+# same file, so it is idempotent and not destructive.
+WRITES_LOCAL_FILE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+)
 
 mcp = MCPServer(
     "garmin",
     instructions=(
-        "Read-only access to the owner's Garmin Connect data. Weights are in kg, durations in "
+        "Read-only access to the owner's Garmin Connect data (download_activity_fit only saves "
+        "a file on the owner's computer). Weights are in kg, durations in "
         "seconds unless a field name says otherwise (duration_min)."
     ),
 )
@@ -50,6 +69,12 @@ def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
             raise ToolError(f"Garmin login needed. {error}") from error
         except GarminRateLimited as error:
             raise ToolError(RATE_LIMIT_MESSAGE) from error
+        except GarminLoginFailed as error:
+            raise ToolError(LOGIN_FAILED_MESSAGE) from error
+        except GarminNoDisplayName as error:
+            raise ToolError(NO_DISPLAY_NAME_MESSAGE) from error
+        except GarminProfileUnavailable as error:
+            raise ToolError(PROFILE_UNAVAILABLE_MESSAGE) from error
         except GarminNotFound as error:
             detail = f" ({error.item})" if error.item else ""
             raise ToolError(NOT_FOUND_MESSAGE + detail) from error
@@ -82,14 +107,81 @@ null when not recorded, e.g. bodyweight or warm-up), duration_s (set length in s
 (rest after the set in seconds; null if no rest was recorded) and warmup (true for warm-up
 sets)."""
 
+DAILY_RANGE = """Dates are YYYY-MM-DD (local calendar days, both inclusive); end_date defaults to
+start_date (one day). At most 31 days per call (one Garmin request per day); split longer
+periods. Every day in the range gets an entry, so count is the number of days. A day Garmin
+cannot answer has all fields null and "error": "no_data" (Garmin has no data for that day, e.g.
+the watch was not worn) or "error": "unavailable" (Garmin failed for that day; retrying later
+may help). Days with data have no error field; a null field there means not measured, not zero."""
 
-def _register(fn: Callable[..., Any], description: str) -> None:
-    """Register a tool: always read-only and always behind `_tool_errors`."""
-    mcp.tool(description=description, annotations=READ_ONLY)(_tool_errors(fn))
+GET_DAILY_SUMMARY_DESCRIPTION = f"""Garmin daily summaries, one per day.
+
+{DAILY_RANGE}
+
+Each day: date, steps, total_kcal, active_kcal and bmr_kcal (kcal), resting_hr, min_hr and
+max_hr (bpm), avg_stress and max_stress (Garmin stress 0-100; null when too little data),
+stress_minutes (minutes spent at rest, low, medium, high stress, in activity and
+uncategorized), body_battery_high, body_battery_low and body_battery_at_wake (0-100),
+moderate_intensity_min and vigorous_intensity_min (intensity minutes)."""
+
+GET_SLEEP_DESCRIPTION = f"""Garmin sleep, one entry per night, dated by the day the night ends.
+
+{DAILY_RANGE}
+
+Each night: date, start_local and end_local (local time, YYYY-MM-DD HH:MM:SS), total_min,
+deep_min, light_min, rem_min and awake_min (minutes), awake_count, score (0-100) and
+score_qualifier (e.g. GOOD, FAIR), avg_overnight_hrv (ms), resting_hr (bpm), avg_sleep_stress
+(0-100), avg_respiration (breaths per minute)."""
+
+GET_HRV_DESCRIPTION = f"""Garmin heart rate variability (HRV), one entry per night.
+
+{DAILY_RANGE}
+
+Each night: date, last_night_avg and last_night_5min_high (ms), weekly_avg (7-day average, ms),
+status (e.g. BALANCED, UNBALANCED, LOW), baseline_low and baseline_upper (the balanced
+baseline range, ms)."""
+
+GET_BODY_COMPOSITION_DESCRIPTION = """Garmin weight and body composition measurements, oldest first.
+
+Dates are YYYY-MM-DD (both inclusive); end_date defaults to today; at most 366 days per call.
+Each measurement: date, weight_kg, bmi, body_fat_pct (%), muscle_mass_kg, bone_mass_kg,
+body_water_pct (%), source (e.g. MANUAL, INDEX_SCALE). Values the scale did not measure are
+null. Days without a measurement are not listed."""
+
+DOWNLOAD_ACTIVITY_FIT_DESCRIPTION = """Download an activity's original .fit file (by id from
+list_activities) to the owner's computer.
+
+Writes <activity_id>.fit to GARMIN_FIT_DIR (default ~/Health/garmin-fit, created if missing; an
+existing file of the same activity is replaced) and returns path and size_bytes; changes nothing
+in Garmin."""
+
+EXERCISE_HISTORY_DESCRIPTION = """Progression of one strength exercise across sessions, oldest
+first.
+
+exercise is a Garmin exercise name such as "incline_dumbbell_bench_press" or a category such as
+"BENCH_PRESS" (a category returns every variant, one row each); case does not matter and spaces
+may replace underscores. Dates are YYYY-MM-DD (both inclusive); end_date defaults to today; at
+most 366 days per call. Each row: date, activity_id, activity_name (the workout, e.g. a
+template name), category, exercise, sets, reps, volume_kg (sum of reps x weight, kg) and
+max_weight_kg (kg), as Garmin summarizes the session. If nothing matches, the error lists up to
+20 exercise names recorded in the range."""
+
+
+def _register(
+    fn: Callable[..., Any], description: str, annotations: ToolAnnotations = READ_ONLY
+) -> None:
+    """Register a tool: always behind `_tool_errors`, read-only unless `annotations` says not."""
+    mcp.tool(description=description, annotations=annotations)(_tool_errors(fn))
 
 
 _register(activities.list_activities, LIST_ACTIVITIES_DESCRIPTION)
 _register(activities.get_activity, GET_ACTIVITY_DESCRIPTION)
+_register(activities.download_activity_fit, DOWNLOAD_ACTIVITY_FIT_DESCRIPTION, WRITES_LOCAL_FILE)
+_register(activities.exercise_history, EXERCISE_HISTORY_DESCRIPTION)
+_register(health.get_daily_summary, GET_DAILY_SUMMARY_DESCRIPTION)
+_register(health.get_sleep, GET_SLEEP_DESCRIPTION)
+_register(health.get_hrv, GET_HRV_DESCRIPTION)
+_register(health.get_body_composition, GET_BODY_COMPOSITION_DESCRIPTION)
 
 
 def main() -> None:

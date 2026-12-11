@@ -2,22 +2,32 @@
 
 - list_activities: activities in a date range with compact fields.
 - get_activity: one activity, including strength exercise sets.
-
-Planned: download_activity_fit (an activity's original .fit file to GARMIN_FIT_DIR).
+- download_activity_fit: an activity's original .fit file, saved to GARMIN_FIT_DIR.
+- exercise_history: one exercise's progression across strength sessions (list data only).
 """
 
+import io
 import logging
-from datetime import date, datetime
+import os
+import re
+import tempfile
+import zipfile
+import zlib
+from pathlib import Path
 from typing import Annotated, Any
 
-from garminconnect import GarminConnectConnectionError
+from garminconnect import Garmin
 from pydantic import Field
 
-from garmin_mcp import auth, shaping
-from garmin_mcp.tools import InvalidArgument
+from garmin_mcp import auth, shaping, tools
+from garmin_mcp.tools import InvalidArgument, date_range
 
 MAX_RANGE_DAYS = 92
 MAX_LIMIT = 200
+MAX_SEEN_EXERCISES = 20
+DEFAULT_FIT_DIR = "~/Health/garmin-fit"
+# A .fit of a long activity is a few MB; anything far bigger is not a real activity file.
+MAX_FIT_BYTES = 64 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -30,15 +40,16 @@ _type_ids: dict[str, int] | None = None
 def _activity_type_ids() -> dict[str, int] | None:
     """typeKey -> typeId from `get_activity_types`, cached for the process lifetime.
 
-    None when the list cannot be loaded (404, connection error, empty or non-list answer):
-    nothing is cached and the caller filters by exact typeKey. Rate-limit and auth errors
+    None when the list cannot be loaded (GarminNotFound, GarminUnavailable, an empty or
+    non-list answer):
+    nothing is cached and the caller filters by exact typeKey. Rate-limit, auth and login errors
     propagate.
     """
     global _type_ids
     if _type_ids is None:
         try:
             raw = auth.call("get_activity_types")
-        except (auth.GarminNotFound, GarminConnectConnectionError) as error:
+        except (auth.GarminNotFound, auth.GarminUnavailable) as error:
             logger.warning("Could not load Garmin activity types: %s", type(error).__name__)
             return None
         ids = {
@@ -51,21 +62,6 @@ def _activity_type_ids() -> dict[str, int] | None:
             return None
         _type_ids = ids
     return _type_ids
-
-
-def _today() -> date:
-    return date.today()
-
-
-def _parse_date(value: str, name: str) -> date:
-    try:
-        if len(value) != 10:
-            raise ValueError
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except (TypeError, ValueError):
-        raise InvalidArgument(
-            f"{name} must be a valid date in YYYY-MM-DD format, got {value!r}."
-        ) from None
 
 
 def list_activities(
@@ -83,16 +79,7 @@ def list_activities(
     loaded, only the exact typeKey matches. `limit` bounds are checked
     by the MCP SDK from the annotation (they appear in the input schema).
     """
-    start = _parse_date(start_date, "start_date")
-    end = _today() if end_date is None else _parse_date(end_date, "end_date")
-    if end < start:
-        raise InvalidArgument("end_date must be on or after start_date.")
-    days = (end - start).days + 1
-    if days > MAX_RANGE_DAYS:
-        raise InvalidArgument(
-            f"The date range is {days} days; at most {MAX_RANGE_DAYS} days per call. "
-            "Split it into shorter ranges."
-        )
+    start, end = date_range(start_date, end_date, MAX_RANGE_DAYS, default_end=tools.today())
 
     type_id = None
     if activity_type:
@@ -147,3 +134,131 @@ def get_activity(activity_id: Annotated[int, Field(ge=1)]) -> dict[str, Any]:
         else:
             summary.update(shaping.strength_details(sets))
     return summary
+
+
+def fit_dir() -> Path:
+    """Where .fit files go: GARMIN_FIT_DIR (with `~` expanded), default ~/Health/garmin-fit."""
+    return Path(os.environ.get("GARMIN_FIT_DIR") or DEFAULT_FIT_DIR).expanduser()
+
+
+def _single_fit(archive: bytes, activity_id: int) -> bytes:
+    """The bytes of the only .fit member of Garmin's ORIGINAL zip.
+
+    Member names are only used to pick `.fit` members, never as paths, so a name such as
+    `../../x.fit` cannot place a file anywhere.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            members = [
+                info
+                for info in zipped.infolist()
+                if not info.is_dir() and info.filename.lower().endswith(".fit")
+            ]
+            if len(members) != 1:
+                found = "no .fit file" if not members else f"{len(members)} .fit files"
+                raise InvalidArgument(
+                    f"Garmin's original file for activity id {activity_id} has {found}; "
+                    "expected exactly one."
+                )
+            with zipped.open(members[0]) as member:
+                data = member.read(MAX_FIT_BYTES + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError):
+        raise InvalidArgument(
+            f"Garmin's original file for activity id {activity_id} is not a zip archive."
+        ) from None
+    if len(data) > MAX_FIT_BYTES:
+        raise InvalidArgument(f"The .fit file of activity id {activity_id} is too large.")
+    return data
+
+
+def download_activity_fit(activity_id: Annotated[int, Field(ge=1)]) -> dict[str, Any]:
+    """Save an activity's original .fit as <GARMIN_FIT_DIR>/<activity_id>.fit; path and size.
+
+    Downloads Garmin's ORIGINAL zip and writes only its single .fit member (via a temporary file
+    in the same directory, then an atomic replace; an existing file is overwritten). Nothing is
+    created when Garmin fails or the zip is unusable.
+    """
+    try:
+        archive = auth.call(
+            "download_activity", str(activity_id), Garmin.ActivityDownloadFormat.ORIGINAL
+        )
+    except auth.GarminNotFound as error:
+        raise auth.GarminNotFound(f"activity id {activity_id}") from error
+    data = _single_fit(archive or b"", activity_id)
+
+    directory = fit_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{activity_id}.fit"
+    fd, temp_name = tempfile.mkstemp(dir=directory, prefix=f".{activity_id}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temp_name, path)
+    except BaseException:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+    return {"path": str(path), "size_bytes": len(data)}
+
+
+def _exercise_key(value: Any) -> str:
+    """Case-, space- and underscore-insensitive form of an exercise name or category."""
+    return re.sub(r"[\s_-]+", "_", str(value or "").strip().lower()).strip("_")
+
+
+def exercise_history(exercise: str, start_date: str, end_date: str | None = None) -> dict[str, Any]:
+    """One exercise across strength sessions, oldest first, from `get_activities_by_date` only.
+
+    `exercise` matches an entry's `subCategory` (e.g. INCLINE_DUMBBELL_BENCH_PRESS) or its
+    `category` (e.g. BENCH_PRESS, which then returns every bench press variant, one row each),
+    ignoring case and with spaces allowed for underscores. No per-activity calls: the numbers
+    are Garmin's `summarizedExerciseSets` (they include any sets Garmin did not tag as warm-up).
+    """
+    query = _exercise_key(exercise)
+    if not query:
+        raise InvalidArgument(
+            "exercise must name an exercise, e.g. 'incline_dumbbell_bench_press'."
+        )
+    start, end = date_range(
+        start_date, end_date, tools.MAX_YEAR_RANGE_DAYS, default_end=tools.today()
+    )
+
+    raw = auth.call("get_activities_by_date", start.isoformat(), end.isoformat()) or []
+    sessions: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in sorted(raw, key=lambda a: a.get("startTimeLocal") or ""):
+        for entry in item.get("summarizedExerciseSets") or []:
+            category, name = entry.get("category"), entry.get("subCategory")
+            key = name or category
+            if key:
+                seen.add(key)
+            if query not in (_exercise_key(name), _exercise_key(category)):
+                continue
+            sessions.append(
+                {
+                    "date": (item.get("startTimeLocal") or "")[:10] or None,
+                    "activity_id": item.get("activityId"),
+                    "activity_name": item.get("activityName"),
+                    **shaping.exercise_row(
+                        category,
+                        key,
+                        entry.get("sets"),
+                        entry.get("reps"),
+                        entry.get("volume"),
+                        entry.get("maxWeight"),
+                    ),
+                }
+            )
+
+    if not sessions:
+        period = f"between {start.isoformat()} and {end.isoformat()}"
+        if not seen:
+            raise InvalidArgument(f"No strength exercises recorded {period}.")
+        listed = sorted(seen)
+        more = ""
+        if len(listed) > MAX_SEEN_EXERCISES:
+            more = f" (first {MAX_SEEN_EXERCISES} of {len(listed)})"
+        raise InvalidArgument(
+            f"No sets of {exercise!r} {period}. "
+            f"Exercises recorded{more}: {', '.join(listed[:MAX_SEEN_EXERCISES])}."
+        )
+    return {"exercise": exercise, "count": len(sessions), "sessions": sessions}

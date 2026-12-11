@@ -19,15 +19,49 @@ def test_server_name():
     assert server.mcp.name == "garmin"
 
 
-def test_registers_exactly_the_activity_tools():
-    assert sorted(t.name for t in list_tools()) == ["get_activity", "list_activities"]
+def test_registers_exactly_the_known_tools():
+    assert sorted(t.name for t in list_tools()) == [
+        "download_activity_fit",
+        "exercise_history",
+        "get_activity",
+        "get_body_composition",
+        "get_daily_summary",
+        "get_hrv",
+        "get_sleep",
+        "list_activities",
+    ]
 
 
-def test_every_tool_is_read_only_and_described():
+# Tools that change something outside Garmin; every other tool is read-only.
+WRITES_LOCALLY = {"download_activity_fit"}
+
+
+def test_every_tool_but_local_writers_is_read_only_and_described():
     for tool in list_tools():
         assert tool.annotations is not None
-        assert tool.annotations.read_only_hint is True
         assert tool.description
+        if tool.name not in WRITES_LOCALLY:
+            assert tool.annotations.read_only_hint is True, tool.name
+            assert tool.annotations.open_world_hint is True, tool.name
+
+
+def test_download_activity_fit_is_annotated_as_a_local_write():
+    tool = {t.name: t for t in list_tools()}["download_activity_fit"]
+
+    assert tool.annotations.read_only_hint is False
+    assert tool.annotations.destructive_hint is False
+    assert tool.annotations.idempotent_hint is True
+    assert tool.annotations.open_world_hint is True
+    text = " ".join(tool.description.split()).lower()  # line breaks and case do not matter
+    assert "writes <activity_id>.fit to garmin_fit_dir" in text
+    assert "changes nothing in garmin" in text
+
+
+def test_per_day_descriptions_explain_error_markers():
+    descriptions = {t.name: t.description for t in list_tools()}
+    for name in ("get_daily_summary", "get_sleep", "get_hrv"):
+        assert '"no_data"' in descriptions[name]
+        assert '"unavailable"' in descriptions[name]
 
 
 def test_descriptions_mention_units():
@@ -37,6 +71,15 @@ def test_descriptions_mention_units():
     assert "per set" in descriptions["get_activity"]
     assert "YYYY-MM-DD" in descriptions["list_activities"]
     assert "sub types" in descriptions["list_activities"]
+    assert "31 days" in descriptions["get_daily_summary"]
+    assert "minutes" in descriptions["get_daily_summary"]
+    assert "minutes" in descriptions["get_sleep"]
+    assert "ms" in descriptions["get_hrv"]
+    assert "kg" in descriptions["get_body_composition"]
+    assert "366 days" in descriptions["get_body_composition"]
+    assert "GARMIN_FIT_DIR" in descriptions["download_activity_fit"]
+    assert "kg" in descriptions["exercise_history"]
+    assert "366 days" in descriptions["exercise_history"]
 
 
 def test_list_activities_schema():
@@ -57,6 +100,12 @@ def test_get_activity_schema_bounds_id():
 VALID_ARGUMENTS = {
     "list_activities": {"start_date": "2026-01-01", "end_date": "2026-01-31"},
     "get_activity": {"activity_id": 1},
+    "get_daily_summary": {"start_date": "2026-01-01"},
+    "get_sleep": {"start_date": "2026-01-01"},
+    "get_hrv": {"start_date": "2026-01-01"},
+    "get_body_composition": {"start_date": "2026-01-01", "end_date": "2026-01-31"},
+    "download_activity_fit": {"activity_id": 1},
+    "exercise_history": {"exercise": "bench_press", "start_date": "2026-01-01"},
 }
 
 

@@ -1,0 +1,41 @@
+{
+  "startDate": "2026-01-01",
+  "endDate": "2026-01-31",
+  "dateWeightList": [
+    {
+      "samplePk": 1768000000001,
+      "date": 1768039200000,
+      "calendarDate": "2026-01-10",
+      "weight": 78450.0,
+      "bmi": 24.21,
+      "bodyFat": 18.4,
+      "bodyWater": 56.2,
+      "boneMass": 3210,
+      "muscleMass": 35120,
+      "physiqueRating": null,
+      "visceralFat": 7.0,
+      "metabolicAge": 29,
+      "sourceType": "INDEX_SCALE",
+      "timestampGMT": 1768032000000,
+      "weightDelta": -200.0
+    },
+    {
+      "samplePk": 1768000000000,
+      "date": 1767434400000,
+      "calendarDate": "2026-01-03",
+      "weight": 78650.0,
+      "bmi": 24.3,
+      "bodyFat": null,
+      "bodyWater": null,
+      "boneMass": null,
+      "muscleMass": 0,
+      "physiqueRating": null,
+      "visceralFat": null,
+      "metabolicAge": null,
+      "sourceType": "MANUAL",
+      "timestampGMT": 1767427200000,
+      "weightDelta": null
+    }
+  ],
+  "totalAverage": {"from": 1767225600000, "until": 1769903999999, "weight": 78550.0, "bmi": 24.25, "bodyFat": 18.4}
+}

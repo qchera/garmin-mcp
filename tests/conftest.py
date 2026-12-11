@@ -1,5 +1,6 @@
 """Shared test setup: keep every test away from the real home directory, env and Garmin."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ from typing import ClassVar
 import pytest
 from garminconnect.client import token_file_path
 
-from garmin_mcp import auth, login_cli
+from garmin_mcp import auth, login_cli, server
 
 EMAIL = "someone@example.com"
 PASSWORD = "fake-password-for-tests"
@@ -34,13 +35,13 @@ def load(name: str):
 
 
 def personal_values(raw):
-    """Values of the personal fields (`owner*`, `userProfileId`) anywhere in a raw response."""
+    """Values of personal fields (`owner*`, `userProfileId/PK/Pk`) anywhere in a raw response."""
     found = []
 
     def visit(value):
         if isinstance(value, dict):
             for key, item in value.items():
-                if key.lower().startswith("owner") or key == "userProfileId":
+                if key.lower().startswith(("owner", "userprofile")):
                     found.append(str(item))
                 visit(item)
         elif isinstance(value, list):
@@ -49,6 +50,41 @@ def personal_values(raw):
 
     visit(raw)
     return found
+
+
+def assert_no_personal_data(result, *raw_responses):
+    """No personal field name or value of `raw_responses` in a tool result (CallToolResult)."""
+    values = [value for raw in raw_responses for value in personal_values(raw)]
+    assert values  # the raw responses really carry personal fields
+    for text in (json.dumps(result.structured_content), *(c.text for c in result.content)):
+        assert "owner" not in text.lower()
+        assert "userprofile" not in text.lower()
+        for value in values:
+            assert value not in text
+
+
+def call_tool(name, arguments):
+    """Call a tool through the MCP server, as a client would."""
+    return asyncio.run(server.mcp.call_tool(name, arguments))
+
+
+def serve(monkeypatch, respond):
+    """Replace `auth.call`; returns the list of recorded `(fn, args, kwargs)` calls.
+
+    `respond` is a fixed response or a callable `(fn, *args) -> response`. A response that is
+    an exception is raised instead of returned.
+    """
+    calls: list[tuple] = []
+
+    def fake_call(fn, /, *args, **kwargs):
+        calls.append((fn, args, kwargs))
+        response = respond(fn, *args) if callable(respond) else respond
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    monkeypatch.setattr(auth, "call", fake_call)
+    return calls
 
 
 STALE_TOKENS = '{"di_token": "stale"}'

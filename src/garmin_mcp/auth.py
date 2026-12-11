@@ -6,8 +6,12 @@ an MFA code: the server runs without a terminal. Missing or rejected tokens rais
 `GarminAuthRequired`, telling the user to run `garmin-mcp-login` in a terminal.
 
 Tools call Garmin through `call()`, never through the client directly: it turns a token that
-Garmin stops accepting into `GarminAuthRequired` and drops the cached client, and a rate limit
-into `GarminRateLimited`, and a missing resource (HTTP 404) into `GarminNotFound`.
+Garmin stops accepting into `GarminAuthRequired` and drops the cached client, a rate limit into
+`GarminRateLimited`, a connection error during login into `GarminLoginFailed`, a profile the
+library cannot load into `GarminProfileUnavailable` (or `GarminNoDisplayName`), a missing
+resource (HTTP 404) into `GarminNotFound`, an empty or privacy-protected answer into
+`GarminNoData` and any other connection error into `GarminUnavailable`. Tools catch only these,
+never garminconnect's own error classes.
 """
 
 import logging
@@ -20,6 +24,7 @@ from typing import Any
 from garminconnect import (
     Garmin,
     GarminConnectAuthenticationError,
+    GarminConnectConnectionError,
     GarminConnectNotFoundError,
     GarminConnectTooManyRequestsError,
 )
@@ -58,6 +63,58 @@ class GarminNotFound(Exception):
     def __init__(self, item: str | None = None) -> None:
         self.item = item
         super().__init__(item or "")
+
+
+class GarminNoData(GarminNotFound):
+    """Garmin answered with nothing at all (the library's "No data received from server", raised
+    by `get_user_summary` for a day without data): treated like a missing item."""
+
+
+class GarminLoginFailed(Exception):
+    """A connection error while logging in from the saved tokens (network, 5xx, even a 404).
+
+    Not a GarminUnavailable: per-day loops and fallbacks catch that one and would log in again
+    for every day. This one aborts the whole tool call once."""
+
+
+class GarminProfileUnavailable(Exception):
+    """The library could not load the profile (display name) a request needs, for any reason:
+    a rejected token, a rate limit, a 5xx or a network error (it wraps them all in one message).
+
+    Not classified by its cause and not a GarminUnavailable: per-day loops and fallbacks let it
+    through, so the whole tool call aborts once. The client is kept; if the tokens really are
+    invalid, the next API call gets a 401 and becomes GarminAuthRequired."""
+
+
+class GarminNoDisplayName(GarminProfileUnavailable):
+    """The profile loaded but has no display name, so requests that need it cannot be made."""
+
+
+class GarminUnavailable(Exception):
+    """Any other Garmin connection error (e.g. a 5xx after the library's retries, a network
+    failure). Deliberately not mapped to a ToolError: the model sees only the SDK's generic
+    "Error executing tool" text, never Garmin's raw error."""
+
+
+# The library's message for an empty answer (`get_user_summary`, garminconnect 0.3.22).
+_NO_DATA_MESSAGE = "No data received from server"
+# The library's GarminConnectAuthenticationError for an answer with `privacyProtected: true`
+# (garminconnect 0.3.22, api/health.py:143-144, `get_user_summary`): not a rejected token.
+# A real 401 reads "Authentication failed: ..." (api/_common.py:670-672).
+_PRIVACY_PROTECTED_MESSAGE = "Authentication error"
+# The library's GarminConnectConnectionError when the profile (display name) cannot be loaded
+# (garminconnect 0.3.22, api/base.py:864-868, `_require_display_name`, used by
+# `get_user_summary` and `get_sleep_data`). It wraps whatever `_load_social_profile` raised.
+_PROFILE_FAILED_MESSAGE = (
+    "Could not load the Garmin social profile, so the display name required for this request "
+    "is unavailable. Please log in again."
+)
+# The library's GarminConnectConnectionError when the profile loaded without a display name
+# (garminconnect 0.3.22, api/base.py:870-873, `_require_display_name`).
+_NO_DISPLAY_NAME_MESSAGE = (
+    "Display name is not set. Your Garmin profile did not include a display name, so this "
+    "request cannot be made."
+)
 
 
 def token_dir() -> Path:
@@ -157,22 +214,32 @@ def call(fn: str | Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     as its first argument (`call(lambda g, day: g.get_stats(day), day)`).
 
     Raises GarminAuthRequired (chained to the library's error) when Garmin rejects the tokens,
-    and drops the cached client so the next call logs in from the token file again.
-    Raises GarminRateLimited (chained) on a rate limit, from the API call or from login, and
-    keeps the client. Raises GarminNotFound (chained) on HTTP 404 from the API call (not from
-    login) and keeps the client. Other connection errors propagate unchanged and keep the client.
+    and drops the cached client so the next call logs in from the token file again. Raises
+    GarminRateLimited (chained) on a rate limit, from the API call or from login, and keeps the
+    client. The library's profile errors become GarminProfileUnavailable
+    (`_PROFILE_FAILED_MESSAGE`, whatever its cause) or GarminNoDisplayName
+    (`_NO_DISPLAY_NAME_MESSAGE`), both chained, keeping the client. Any other connection error during login (a 404 included) becomes
+    GarminLoginFailed (chained). From the API call, raises GarminNotFound (chained) on HTTP 404
+    and GarminNoData (a GarminNotFound) on the library's "No data received from server" or a
+    privacy-protected answer, keeping the client. Every other connection error from the API call
+    becomes GarminUnavailable (chained) and keeps the client.
     """
     try:
         garmin = get_client()
     except GarminConnectTooManyRequestsError as error:
         logger.warning("Garmin rate limit during login: %s", error)
         raise GarminRateLimited(str(error)) from error
-    # A 404 during login is not "no such item": it propagates as a connection error.
+    except GarminConnectConnectionError as error:
+        # A 404 during login is not "no such item": it is a login failure like any other.
+        logger.warning("Garmin connection error during login: %s", error)
+        raise GarminLoginFailed(str(error)) from error
     try:
         if isinstance(fn, str):
             return getattr(garmin, fn)(*args, **kwargs)
         return fn(garmin, *args, **kwargs)
     except GarminConnectAuthenticationError as error:
+        if str(error) == _PRIVACY_PROTECTED_MESSAGE:
+            raise GarminNoData() from error
         logger.info("Garmin rejected the tokens during an API call")
         _drop_client(garmin)
         raise GarminAuthRequired("Garmin no longer accepts the saved tokens.") from error
@@ -181,3 +248,14 @@ def call(fn: str | Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         raise GarminRateLimited(str(error)) from error
     except GarminConnectNotFoundError as error:
         raise GarminNotFound() from error
+    except GarminConnectConnectionError as error:
+        if str(error) == _NO_DATA_MESSAGE:
+            raise GarminNoData() from error
+        if str(error) == _PROFILE_FAILED_MESSAGE:
+            logger.warning("Garmin profile could not be loaded: %s", error.__cause__)
+            raise GarminProfileUnavailable() from error
+        if str(error) == _NO_DISPLAY_NAME_MESSAGE:
+            logger.warning("Garmin profile has no display name")
+            raise GarminNoDisplayName() from error
+        logger.warning("Garmin connection error: %s", error)
+        raise GarminUnavailable(str(error)) from error

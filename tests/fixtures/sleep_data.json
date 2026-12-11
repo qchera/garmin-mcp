@@ -1,0 +1,43 @@
+{
+  "dailySleepDTO": {
+    "id": 1767990000000,
+    "userProfilePK": 98765432,
+    "calendarDate": "2026-01-10",
+    "sleepTimeSeconds": 26400,
+    "napTimeSeconds": 0,
+    "sleepWindowConfirmed": true,
+    "sleepStartTimestampGMT": 1767990600000,
+    "sleepEndTimestampGMT": 1768018800000,
+    "sleepStartTimestampLocal": 1767997800000,
+    "sleepEndTimestampLocal": 1768026000000,
+    "deepSleepSeconds": 5400,
+    "lightSleepSeconds": 14400,
+    "remSleepSeconds": 6600,
+    "awakeSleepSeconds": 1800,
+    "awakeCount": 2,
+    "avgSleepStress": 14.0,
+    "averageRespirationValue": 13.0,
+    "lowestRespirationValue": 9.0,
+    "highestRespirationValue": 18.0,
+    "sleepScores": {
+      "overall": {"value": 81, "qualifierKey": "GOOD"},
+      "totalDuration": {"qualifierKey": "GOOD", "optimalStart": 28800.0, "optimalEnd": 28800.0},
+      "deepPercentage": {"value": 20, "qualifierKey": "EXCELLENT"},
+      "lightPercentage": {"value": 55, "qualifierKey": "GOOD"},
+      "remPercentage": {"value": 25, "qualifierKey": "EXCELLENT"},
+      "restlessness": {"qualifierKey": "GOOD"},
+      "stress": {"qualifierKey": "GOOD"},
+      "awakeCount": {"qualifierKey": "GOOD"}
+    }
+  },
+  "sleepMovement": [{"startGMT": "2026-01-09T20:30:00.0", "activityLevel": 1.2}],
+  "remSleepData": true,
+  "sleepLevels": [{"startGMT": "2026-01-09T20:30:00.0", "endGMT": "2026-01-09T21:00:00.0", "activityLevel": 1.0}],
+  "sleepHeartRate": [{"value": 52, "startGMT": 1767990600000}],
+  "sleepStress": [{"value": 12, "startGMT": 1767990600000}],
+  "restlessMomentsCount": 31,
+  "avgOvernightHrv": 47.0,
+  "hrvStatus": "BALANCED",
+  "restingHeartRate": 54,
+  "bodyBatteryChange": 58
+}

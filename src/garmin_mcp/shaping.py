@@ -2,9 +2,11 @@
 
 Pure functions: they pick known fields by name (an allow-list), so personal fields such as
 `ownerFullName`, `ownerDisplayName` or `ownerProfileImageUrl*` and any field Garmin adds later
-never reach tool output. Garmin reports weights and volume in grams; output is in kg.
+never reach tool output (activities carry `owner*`, health responses `userProfileId`,
+`userProfilePK` or `userProfilePk`). Garmin reports weights and volume in grams; output is in kg.
 """
 
+from datetime import UTC, datetime
 from itertools import pairwise
 from typing import Any
 
@@ -14,6 +16,10 @@ WARM_UP_CATEGORY = "WARM_UP"
 
 def _round(value: float | None, digits: int = 1) -> float | None:
     return None if value is None else round(value, digits)
+
+
+def _minutes(seconds: float | None) -> float | None:
+    return _round(None if seconds is None else seconds / 60)
 
 
 def grams_to_kg(grams: float | None) -> float | None:
@@ -34,10 +40,10 @@ def _flatten_activity(raw: dict[str, Any]) -> dict[str, Any]:
     return flat
 
 
-def _exercise(
+def exercise_row(
     category: Any, name: Any, sets: Any, reps: Any, volume_g: float | None, max_weight_g: Any
 ) -> dict[str, Any]:
-    """One per-exercise summary entry, the same shape for both sources."""
+    """One per-exercise summary entry, the same shape for every source (and exercise_history)."""
     return {
         "category": category,
         "exercise": name,
@@ -56,13 +62,12 @@ def activity_summary(raw: dict[str, Any]) -> dict[str, Any]:
     `strength_details` (`get_activity`).
     """
     flat = _flatten_activity(raw)
-    duration_s = flat.get("duration")
     summary: dict[str, Any] = {
         "id": flat.get("activityId"),
         "start": flat.get("startTimeLocal"),
         "type": (flat.get("activityType") or {}).get("typeKey"),
         "name": flat.get("activityName"),
-        "duration_min": _round(None if duration_s is None else duration_s / 60),
+        "duration_min": _minutes(flat.get("duration")),
         "avg_hr": flat.get("averageHR"),
         "max_hr": flat.get("maxHR"),
         "calories": flat.get("calories"),
@@ -81,7 +86,7 @@ def summarized_strength(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "total_reps": raw.get("totalReps"),
         "exercises": [
-            _exercise(
+            exercise_row(
                 item.get("category"),
                 item.get("subCategory"),
                 item.get("sets"),
@@ -160,7 +165,7 @@ def strength_details(raw: dict[str, Any] | None) -> dict[str, Any]:
             item["max_weight_g"] = max(item["max_weight_g"] or 0, weight_g)
 
     exercises = [
-        _exercise(
+        exercise_row(
             category, name, item["sets"], item["reps"], item["volume_g"], item["max_weight_g"]
         )
         for (category, name), item in totals.items()
@@ -170,3 +175,156 @@ def strength_details(raw: dict[str, Any] | None) -> dict[str, Any]:
         "exercises": exercises,
         "sets": sets,
     }
+
+
+# --- health ------------------------------------------------------------------------------
+
+# Output name -> Garmin's seconds field in `get_user_summary`.
+_STRESS_DURATIONS = {
+    "rest": "restStressDuration",
+    "low": "lowStressDuration",
+    "medium": "mediumStressDuration",
+    "high": "highStressDuration",
+    "activity": "activityStressDuration",
+    "uncategorized": "uncategorizedStressDuration",
+}
+
+
+def _unless_empty(entry: dict[str, Any], keep_empty: bool) -> dict[str, Any] | None:
+    """`entry`, or None when it holds nothing but its date (a dict of nulls counts as null)
+    and `keep_empty` is false."""
+    if keep_empty:
+        return entry
+    has_data = any(
+        value is not None
+        and not (isinstance(value, dict) and all(v is None for v in value.values()))
+        for key, value in entry.items()
+        if key != "date"
+    )
+    return entry if has_data else None
+
+
+def _stress_level(value: Any) -> Any:
+    """Garmin's stress level; its negative codes (-1, -2: too little data) become None."""
+    return None if isinstance(value, int | float) and value < 0 else value
+
+
+def daily_summary(
+    raw: dict[str, Any] | None, day: str, *, keep_empty: bool = False
+) -> dict[str, Any] | None:
+    """Compact daily summary from `get_user_summary`; None for a day without data.
+
+    With `keep_empty`, a day without data gives every field null instead (the entry of a day
+    Garmin could not answer). Calories in kcal, heart rate in bpm, stress levels 0-100, time per stress level in minutes,
+    body battery 0-100, intensity minutes as Garmin counts them.
+    """
+    raw = raw or {}
+    entry = {
+        "date": day,
+        "steps": raw.get("totalSteps"),
+        "total_kcal": raw.get("totalKilocalories"),
+        "active_kcal": raw.get("activeKilocalories"),
+        "bmr_kcal": raw.get("bmrKilocalories"),
+        "resting_hr": raw.get("restingHeartRate"),
+        "min_hr": raw.get("minHeartRate"),
+        "max_hr": raw.get("maxHeartRate"),
+        "avg_stress": _stress_level(raw.get("averageStressLevel")),
+        "max_stress": _stress_level(raw.get("maxStressLevel")),
+        "stress_minutes": {
+            name: _minutes(raw.get(field)) for name, field in _STRESS_DURATIONS.items()
+        },
+        "body_battery_high": raw.get("bodyBatteryHighestValue"),
+        "body_battery_low": raw.get("bodyBatteryLowestValue"),
+        "body_battery_at_wake": raw.get("bodyBatteryAtWakeTime"),
+        "moderate_intensity_min": raw.get("moderateIntensityMinutes"),
+        "vigorous_intensity_min": raw.get("vigorousIntensityMinutes"),
+    }
+    return _unless_empty(entry, keep_empty)
+
+
+def _local_time(epoch_ms: float | None) -> str | None:
+    """Garmin's `*TimestampLocal` (local wall time encoded as epoch ms) as YYYY-MM-DD HH:MM:SS."""
+    if epoch_ms is None:
+        return None
+    return datetime.fromtimestamp(epoch_ms / 1000, UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def sleep_night(
+    raw: dict[str, Any] | None, day: str, *, keep_empty: bool = False
+) -> dict[str, Any] | None:
+    """Compact night from `get_sleep_data` (arrays dropped); None for a night without sleep.
+
+    Garmin answers a night without sleep with an empty `dailySleepDTO` (no `sleepTimeSeconds`);
+    then the top-level HRV and resting HR are ignored too. With `keep_empty`, such a night gives
+    every field but `date` null instead of None.
+    """
+    raw = raw or {}
+    dto = raw.get("dailySleepDTO") or {}
+    if dto.get("sleepTimeSeconds") is None:
+        raw, dto = {}, {}
+    overall = (dto.get("sleepScores") or {}).get("overall") or {}
+    entry = {
+        "date": day,
+        "start_local": _local_time(dto.get("sleepStartTimestampLocal")),
+        "end_local": _local_time(dto.get("sleepEndTimestampLocal")),
+        "total_min": _minutes(dto.get("sleepTimeSeconds")),
+        "deep_min": _minutes(dto.get("deepSleepSeconds")),
+        "light_min": _minutes(dto.get("lightSleepSeconds")),
+        "rem_min": _minutes(dto.get("remSleepSeconds")),
+        "awake_min": _minutes(dto.get("awakeSleepSeconds")),
+        "awake_count": dto.get("awakeCount"),
+        "score": overall.get("value"),
+        "score_qualifier": overall.get("qualifierKey"),
+        "avg_overnight_hrv": raw.get("avgOvernightHrv"),
+        "resting_hr": raw.get("restingHeartRate"),
+        "avg_sleep_stress": dto.get("avgSleepStress"),
+        "avg_respiration": dto.get("averageRespirationValue"),
+    }
+    return _unless_empty(entry, keep_empty)
+
+
+def hrv_night(
+    raw: dict[str, Any] | None, day: str, *, keep_empty: bool = False
+) -> dict[str, Any] | None:
+    """Compact HRV night from `hrvSummary` of `get_hrv_data` (ms); None for a night without data
+    (Garmin answers None), or every field but `date` null with `keep_empty`."""
+    summary = (raw or {}).get("hrvSummary") or {}
+    baseline = summary.get("baseline") or {}
+    entry = {
+        "date": day,
+        "last_night_avg": summary.get("lastNightAvg"),
+        "last_night_5min_high": summary.get("lastNight5MinHigh"),
+        "weekly_avg": summary.get("weeklyAvg"),
+        "status": summary.get("status"),
+        "baseline_low": baseline.get("balancedLow"),
+        "baseline_upper": baseline.get("balancedUpper"),
+    }
+    return _unless_empty(entry, keep_empty)
+
+
+def _mass_kg(grams: float | None) -> float | None:
+    """A body mass in grams to kg; Garmin's 0 (not measured) becomes None."""
+    return grams_to_kg(grams) if grams else None
+
+
+def body_composition(raw: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Measurements from `get_body_composition`'s `dateWeightList`, oldest first.
+
+    Garmin's masses are grams (weight, muscleMass, boneMass); output is kg. Body fat and water
+    are percentages. Ids and timestamps (`samplePk`, `timestampGMT`) are dropped.
+    """
+    items = (raw or {}).get("dateWeightList") or []
+    items = sorted(items, key=lambda m: (m.get("calendarDate") or "", m.get("date") or 0))
+    return [
+        {
+            "date": item.get("calendarDate"),
+            "weight_kg": _mass_kg(item.get("weight")),
+            "bmi": _round(item.get("bmi")),
+            "body_fat_pct": _round(item.get("bodyFat")),
+            "muscle_mass_kg": _mass_kg(item.get("muscleMass")),
+            "bone_mass_kg": _mass_kg(item.get("boneMass")),
+            "body_water_pct": _round(item.get("bodyWater")),
+            "source": item.get("sourceType"),
+        }
+        for item in items
+    ]

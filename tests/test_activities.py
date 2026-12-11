@@ -1,20 +1,21 @@
 """Activity tools, with `auth.call` replaced by a recorder serving synthetic fixtures."""
 
-import asyncio
-import json
 from datetime import date
 
 import pytest
-from conftest import load, personal_values
-from garminconnect import GarminConnectConnectionError, GarminConnectNotFoundError
+from conftest import (
+    FRESH_TOKENS,
+    FakeGarmin,
+    assert_no_personal_data,
+    call_tool,
+    load,
+    write_token_file,
+)
+from garminconnect import GarminConnectConnectionError
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-from garmin_mcp import auth, server, shaping
+from garmin_mcp import auth, shaping, tools
 from garmin_mcp.tools import InvalidArgument, activities
-
-
-def call_tool(name, arguments):
-    return asyncio.run(server.mcp.call_tool(name, arguments))
 
 
 @pytest.fixture(autouse=True)
@@ -73,21 +74,11 @@ def test_list_activities_strength_wiring(garmin_calls):
     assert "exercises" not in by_id[raw[1]["activityId"]]
 
 
-def assert_no_personal_data(result, *raw_responses):
-    text = json.dumps(result)
-    assert "owner" not in text.lower()
-    assert "userprofileid" not in text.lower()
-    for raw in raw_responses:
-        for value in personal_values(raw):
-            assert value not in text
-
-
 def test_list_activities_end_to_end_leaks_no_personal_data(garmin_calls):
     result = call_tool("list_activities", {"start_date": "2026-01-01", "end_date": "2026-01-31"})
 
     assert result.structured_content["count"] == 3
-    assert_no_personal_data(result.structured_content, load("activities_by_date.json"))
-    assert_no_personal_data([c.text for c in result.content], load("activities_by_date.json"))
+    assert_no_personal_data(result, load("activities_by_date.json"))
 
 
 def test_get_activity_end_to_end_leaks_no_personal_data(garmin_calls):
@@ -95,8 +86,7 @@ def test_get_activity_end_to_end_leaks_no_personal_data(garmin_calls):
 
     assert result.structured_content["sets"]
     raws = (load("activity_strength.json"), load("exercise_sets.json"))
-    assert_no_personal_data(result.structured_content, *raws)
-    assert_no_personal_data([c.text for c in result.content], *raws)
+    assert_no_personal_data(result, *raws)
 
 
 def test_list_activities_limit(garmin_calls):
@@ -107,7 +97,7 @@ def test_list_activities_limit(garmin_calls):
 
 
 def test_list_activities_end_defaults_to_today(garmin_calls, monkeypatch):
-    monkeypatch.setattr(activities, "_today", lambda: date(2026, 1, 20))
+    monkeypatch.setattr(tools, "today", lambda: date(2026, 1, 20))
 
     activities.list_activities("2026-01-01")
 
@@ -326,16 +316,14 @@ def _types_failure(kind):
     def fail():
         if kind == "not_found":
             raise auth.GarminNotFound()
-        if kind == "connection":
-            raise GarminConnectConnectionError("network down")
-        if kind == "login_not_found":
-            raise GarminConnectNotFoundError("404 during login")
+        if kind == "unavailable":
+            raise auth.GarminUnavailable("network down")
         return {"empty": [], "none": None, "dict": {"typeKey": "running"}}[kind]
 
     return fail
 
 
-TYPE_FAILURES = ["not_found", "connection", "login_not_found", "empty", "none", "dict"]
+TYPE_FAILURES = ["not_found", "unavailable", "empty", "none", "dict"]
 
 
 @pytest.fixture
@@ -381,3 +369,19 @@ def test_list_activities_type_list_rate_limit_and_auth_propagate(monkeypatch, er
 
     with pytest.raises(type(error)):
         activities.list_activities("2026-01-01", "2026-01-31", "running")
+
+
+def test_r1_login_failure_is_not_a_type_list_fallback(token_dir):
+    """R1-1: a connection error during login aborts list_activities once; the type-list fallback
+    does not swallow it and log in a second time for get_activities_by_date."""
+    write_token_file(str(token_dir), FRESH_TOKENS)
+    FakeGarmin.login_error = GarminConnectConnectionError("network down")
+
+    with pytest.raises(ToolError, match="Could not reach Garmin to log in") as caught:
+        call_tool(
+            "list_activities",
+            {"start_date": "2026-01-01", "end_date": "2026-01-31", "activity_type": "running"},
+        )
+
+    assert not isinstance(caught.value, UnexpectedToolError)
+    assert FakeGarmin.total_login_calls() == 1

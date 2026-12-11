@@ -186,15 +186,16 @@ def test_call_maps_rate_limit_during_login(token_dir):
     assert excinfo.value.__cause__ is original
 
 
-def test_call_propagates_connection_errors_and_keeps_client(token_dir):
+def test_call_maps_connection_errors_to_unavailable_and_keeps_client(token_dir):
     write_tokens(token_dir)
-    error = GarminConnectConnectionError("network down")
+    error = GarminConnectConnectionError("500 Server Error")
     FakeGarmin.api_error = error
 
-    with pytest.raises(GarminConnectConnectionError) as excinfo:
+    with pytest.raises(auth.GarminUnavailable) as excinfo:
         auth.call("get_stats", "2026-01-01")
 
-    assert excinfo.value is error
+    assert not isinstance(excinfo.value, auth.GarminNotFound)
+    assert excinfo.value.__cause__ is error
     FakeGarmin.api_error = None
     auth.call("get_stats", "2026-01-01")
     assert len(FakeGarmin.instances) == 1
@@ -215,6 +216,22 @@ def test_call_maps_not_found_and_keeps_client(token_dir):
 
 
 # F3b: a token file replaced after login (the owner logged in again) replaces the client.
+def test_call_maps_no_data_to_no_data_and_keeps_client(token_dir):
+    write_tokens(token_dir)
+    original = GarminConnectConnectionError("No data received from server")
+    FakeGarmin.api_error = original
+
+    with pytest.raises(auth.GarminNoData) as excinfo:
+        auth.call("get_stats", "2026-01-01")
+
+    assert isinstance(excinfo.value, auth.GarminNotFound)
+    assert excinfo.value.item is None
+    assert excinfo.value.__cause__ is original
+    FakeGarmin.api_error = None
+    auth.call("get_stats", "2026-01-01")
+    assert len(FakeGarmin.instances) == 1
+
+
 def test_get_client_logs_in_again_when_token_file_changes(token_dir):
     write_tokens(token_dir)
     first = auth.get_client()
@@ -314,13 +331,23 @@ def test_get_client_refuses_inline_token_json_without_login(monkeypatch):
     assert FakeGarmin.instances == []
 
 
-# R2-1: a 404 during login is not "no such item": only the API call's 404 is mapped.
-def test_call_does_not_map_not_found_during_login(token_dir):
+# R2-1: a 404 during login is not "no such item": only the API call's 404 is GarminNotFound.
+# R1-1: any connection error during login (a 404 or "No data received" included) is a login
+# failure, not GarminUnavailable: per-day loops catch that one and would log in once per day.
+@pytest.mark.parametrize(
+    "original",
+    [
+        GarminConnectNotFoundError("404 Not Found"),
+        GarminConnectConnectionError("No data received from server"),
+        GarminConnectConnectionError("network down"),
+    ],
+)
+def test_call_maps_connection_errors_during_login_to_login_failed(token_dir, original):
     write_tokens(token_dir)
-    original = GarminConnectNotFoundError("404 Not Found")
     FakeGarmin.login_error = original
 
-    with pytest.raises(GarminConnectNotFoundError) as excinfo:
+    with pytest.raises(auth.GarminLoginFailed) as excinfo:
         auth.call("get_stats", "2026-01-01")
 
-    assert excinfo.value is original
+    assert not isinstance(excinfo.value, auth.GarminNotFound | auth.GarminUnavailable)
+    assert excinfo.value.__cause__ is original
