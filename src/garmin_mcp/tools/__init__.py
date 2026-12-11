@@ -3,7 +3,9 @@
 Tool functions are plain Python, independent of the MCP SDK; `server.py` registers them.
 """
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
+
+from garmin_mcp import dates
 
 # Longest range of the tools that cover it with one Garmin call (body composition, exercise
 # history): a year, leap day included.
@@ -14,18 +16,11 @@ class InvalidArgument(ValueError):
     """A tool argument the model can correct; its message is shown to the model."""
 
 
-def today() -> date:
-    """Today's local date; tests patch it (call it as `tools.today()` so the patch applies)."""
-    return date.today()
-
-
 def parse_date(value: str, name: str) -> date:
-    """A strict YYYY-MM-DD date; InvalidArgument naming the argument otherwise."""
+    """A strict YYYY-MM-DD date (`dates.parse`); InvalidArgument naming the argument otherwise."""
     try:
-        if len(value) != 10:
-            raise ValueError
-        return datetime.strptime(value, "%Y-%m-%d").date()
-    except (TypeError, ValueError):
+        return dates.parse(value)
+    except ValueError:
         raise InvalidArgument(
             f"{name} must be a valid date in YYYY-MM-DD format, got {value!r}."
         ) from None

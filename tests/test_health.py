@@ -20,13 +20,13 @@ from garminconnect import (
 )
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-from garmin_mcp import auth, shaping, tools
+from garmin_mcp import auth, dates, shaping
 from garmin_mcp.tools import InvalidArgument, health
 
 RESPONSES = {
     "get_user_summary": "user_summary.json",
     "get_sleep_data": "sleep_data.json",
-    "get_hrv_data": "hrv_data.json",
+    "get_hrv_data_range": "hrv_data_range.json",
     "get_body_composition": "body_composition.json",
 }
 
@@ -112,7 +112,7 @@ def test_get_daily_summary_one_call_per_day(garmin_calls):
 @pytest.mark.parametrize("name", ["get_daily_summary", "get_sleep", "get_hrv"])
 def test_daily_tools_end_defaults_to_start_date(garmin_calls, monkeypatch, name):
     """One day per call by default, so an old start_date never trips the 31-day limit."""
-    monkeypatch.setattr(tools, "today", lambda: date(2026, 6, 1))
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 6, 1))
 
     result = getattr(health, name)("2026-01-10")
 
@@ -121,7 +121,7 @@ def test_daily_tools_end_defaults_to_start_date(garmin_calls, monkeypatch, name)
 
 
 def test_body_composition_end_defaults_to_today(garmin_calls, monkeypatch):
-    monkeypatch.setattr(tools, "today", lambda: date(2026, 1, 31))
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 31))
 
     health.get_body_composition("2026-01-01")
 
@@ -231,21 +231,109 @@ def test_hrv_night_without_data_is_none_or_nulls(raw):
     assert all(value is None for key, value in night.items() if key != "date")
 
 
-def test_get_hrv_none_from_garmin_gives_null_entry(monkeypatch):
-    serve_by_date(monkeypatch, {"2026-01-10": load("hrv_data.json"), "2026-01-11": None})
+def null_night(day, error):
+    return {**shaping.hrv_night(None, day, keep_empty=True), "error": error}
 
+
+def test_get_hrv_one_range_call_entry_per_day_in_order(garmin_calls):
+    """Garmin's hrvSummaries come in any order; a day missing from them is no_data."""
+    result = health.get_hrv("2026-01-09", "2026-01-11")
+
+    assert garmin_calls == [("get_hrv_data_range", ("2026-01-09", "2026-01-11"), {})]
+    assert result["count"] == 3
+    assert result["nights"] == [
+        {
+            "date": "2026-01-09",
+            "last_night_avg": 44,
+            "last_night_5min_high": 66,
+            "weekly_avg": 48,
+            "status": "BALANCED",
+            "baseline_low": 42,
+            "baseline_upper": 58,
+        },
+        null_night("2026-01-10", "no_data"),
+        {
+            "date": "2026-01-11",
+            "last_night_avg": 52,
+            "last_night_5min_high": 74,
+            "weekly_avg": 50,
+            "status": "BALANCED",
+            "baseline_low": 42,
+            "baseline_upper": 58,
+        },
+    ]
+
+
+def test_get_hrv_ignores_summaries_outside_the_range(garmin_calls):
     result = health.get_hrv("2026-01-10", "2026-01-11")
 
-    assert [n["last_night_avg"] for n in result["nights"]] == [47, None]
-    assert result["count"] == 2
+    assert [n["date"] for n in result["nights"]] == ["2026-01-10", "2026-01-11"]
+    assert [n.get("error") for n in result["nights"]] == ["no_data", None]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, {}, {"hrvSummaries": None}, {"hrvSummaries": []}, auth.GarminNotFound()],
+    ids=["none", "empty", "null-list", "empty-list", "not-found"],
+)
+def test_get_hrv_empty_answer_gives_no_data_for_every_day(monkeypatch, answer):
+    serve(monkeypatch, answer)
+
+    result = health.get_hrv("2026-01-09", "2026-01-11")
+
+    assert result["count"] == 3
+    assert result["nights"] == [
+        null_night(day, "no_data") for day in ("2026-01-09", "2026-01-10", "2026-01-11")
+    ]
+
+
+def test_get_hrv_unavailable_marks_every_requested_day(monkeypatch):
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 10))
+    calls = serve(monkeypatch, auth.GarminUnavailable("503 Service Unavailable"))
+
+    result = health.get_hrv("2026-01-09", "2026-01-11")
+
+    assert calls == [("get_hrv_data_range", ("2026-01-09", "2026-01-10"), {})]
+    assert [n["error"] for n in result["nights"]] == ["unavailable", "unavailable", "no_data"]
+
+
+def test_get_hrv_future_range_makes_no_call(monkeypatch):
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 8))
+    calls = serve(monkeypatch, load("hrv_data_range.json"))
+
+    result = health.get_hrv("2026-01-09", "2026-01-10")
+
+    assert calls == []
+    assert result == {
+        "count": 2,
+        "nights": [null_night("2026-01-09", "no_data"), null_night("2026-01-10", "no_data")],
+    }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        auth.GarminRateLimited("HTTP 429"),
+        auth.GarminAuthRequired("Garmin rejected the tokens."),
+        auth.GarminLoginFailed("x"),
+        auth.GarminProfileUnavailable(),
+    ],
+    ids=["rate-limit", "auth", "login", "profile"],
+)
+def test_get_hrv_abort_errors_propagate(monkeypatch, error):
+    serve(monkeypatch, error)
+
+    with pytest.raises(type(error)):
+        health.get_hrv("2026-01-09", "2026-01-11")
 
 
 def test_get_hrv_end_to_end_leaks_no_personal_data(garmin_calls):
-    result = call_tool("get_hrv", {"start_date": "2026-01-10", "end_date": "2026-01-10"})
+    result = call_tool("get_hrv", {"start_date": "2026-01-09", "end_date": "2026-01-11"})
 
     assert not result.is_error
-    assert_no_personal_data(result, load("hrv_data.json"))
-    assert "hrvValue" not in json.dumps(result.structured_content)
+    assert_no_personal_data(result, load("hrv_data_range.json"))
+    text = json.dumps(result.structured_content)
+    assert "feedbackPhrase" not in text and "createTimeStamp" not in text
 
 
 # --- get_body_composition ----------------------------------------------------------------
@@ -307,11 +395,27 @@ def test_get_body_composition_end_to_end_has_no_raw_ids(garmin_calls):
 DAILY_TOOLS = ["get_daily_summary", "get_sleep", "get_hrv"]
 
 
-@pytest.mark.parametrize("name", DAILY_TOOLS)
+# The tools that ask Garmin once per day (get_hrv asks once per range, D7): their fixture, the
+# list key in the result and a field the fixture fills.
+PER_DAY = {
+    "get_daily_summary": ("user_summary.json", "days", "steps"),
+    "get_sleep": ("sleep_data.json", "nights", "score"),
+}
+PER_DAY_TOOLS = list(PER_DAY)
+
+
+@pytest.mark.parametrize("name", PER_DAY_TOOLS)
 def test_daily_tools_accept_31_days(garmin_calls, name):
     getattr(health, name)("2026-01-01", "2026-01-31")
 
     assert len(garmin_calls) == 31
+
+
+def test_get_hrv_accepts_31_days_in_one_call(garmin_calls):
+    result = health.get_hrv("2026-01-01", "2026-01-31")
+
+    assert garmin_calls == [("get_hrv_data_range", ("2026-01-01", "2026-01-31"), {})]
+    assert result["count"] == 31
 
 
 @pytest.mark.parametrize("name", DAILY_TOOLS)
@@ -345,20 +449,13 @@ def test_health_tools_reject_bad_dates_as_tool_error(garmin_calls, name, start, 
 
 # --- days Garmin cannot answer -----------------------------------------------------------
 
-# Per tool: its fixture, the list key in the result and a field the fixture fills.
-PER_DAY = {
-    "get_daily_summary": ("user_summary.json", "days", "steps"),
-    "get_sleep": ("sleep_data.json", "nights", "score"),
-    "get_hrv": ("hrv_data.json", "nights", "last_night_avg"),
-}
-
 
 def no_data_error():
     """What `auth.call` raises for the library's "No data received from server"."""
     return auth.GarminNoData()
 
 
-@pytest.mark.parametrize("name", DAILY_TOOLS)
+@pytest.mark.parametrize("name", PER_DAY_TOOLS)
 @pytest.mark.parametrize("empty", [None, {}, "raises"])
 def test_daily_tools_keep_empty_and_failing_days(monkeypatch, name, empty):
     """One empty and one failing day keep their entries, marked; the call does not fail."""
@@ -404,10 +501,10 @@ def test_night_without_sleep_is_marked_no_data(monkeypatch):
 def test_not_found_day_is_marked_no_data(monkeypatch):
     serve_by_date(monkeypatch, {"2026-01-10": auth.GarminNotFound()})
 
-    assert health.get_hrv("2026-01-10")["nights"][0]["error"] == "no_data"
+    assert health.get_sleep("2026-01-10")["nights"][0]["error"] == "no_data"
 
 
-@pytest.mark.parametrize("name", DAILY_TOOLS)
+@pytest.mark.parametrize("name", PER_DAY_TOOLS)
 @pytest.mark.parametrize(
     "error",
     [auth.GarminRateLimited("HTTP 429"), auth.GarminAuthRequired("Garmin rejected the tokens.")],
@@ -443,20 +540,32 @@ def test_marked_days_reach_the_model_end_to_end(monkeypatch):
 
 
 def test_days_after_today_are_no_data_without_calling_garmin(monkeypatch):
-    monkeypatch.setattr(tools, "today", lambda: date(2026, 1, 10))
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 10))
     calls = serve_by_date(
-        monkeypatch, {"2026-01-09": load("hrv_data.json"), "2026-01-10": load("hrv_data.json")}
+        monkeypatch, {"2026-01-09": load("sleep_data.json"), "2026-01-10": load("sleep_data.json")}
     )
 
-    result = health.get_hrv("2026-01-09", "2026-01-12")
+    result = health.get_sleep("2026-01-09", "2026-01-12")
 
     assert [c[1][0] for c in calls] == ["2026-01-09", "2026-01-10"]
     assert result["count"] == 4
     assert [n.get("error") for n in result["nights"]] == [None, None, "no_data", "no_data"]
     assert result["nights"][3] == {
-        **shaping.hrv_night(None, "2026-01-12", keep_empty=True),
+        **shaping.sleep_night(None, "2026-01-12", keep_empty=True),
         "error": "no_data",
     }
+
+
+def test_get_hrv_asks_only_up_to_today(monkeypatch):
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 10))
+    calls = serve(monkeypatch, load("hrv_data_range.json"))
+
+    result = health.get_hrv("2026-01-09", "2026-01-12")
+
+    assert calls == [("get_hrv_data_range", ("2026-01-09", "2026-01-10"), {})]
+    assert result["count"] == 4
+    # 01-11 is in Garmin's answer but after today: never asked for, so no_data.
+    assert [n.get("error") for n in result["nights"]] == [None, "no_data", "no_data", "no_data"]
 
 
 # --- round 1 (/code-review high): library errors through the real `auth.call` -------------
@@ -476,19 +585,11 @@ def real_call(token_dir):
     return token_dir
 
 
-def summary_per_day(monkeypatch, respond):
-    """FakeGarmin.get_user_summary answering via `respond(day)`; returns the days asked."""
-    asked: list[str] = []
-
-    def get_user_summary(self, day):
-        asked.append(day)
-        response = respond(day)
-        if isinstance(response, BaseException):
-            raise response
-        return response
-
-    monkeypatch.setattr(FakeGarmin, "get_user_summary", get_user_summary, raising=False)
-    return asked
+def summary_per_day(garmin, respond):
+    """FakeGarmin.get_user_summary answering via `respond(day)`; returns a function giving the
+    days asked so far."""
+    garmin.responses["get_user_summary"] = respond
+    return lambda: garmin.first_args("get_user_summary")
 
 
 def test_r1_login_connection_error_aborts_range_with_one_login(real_call):
@@ -503,25 +604,25 @@ def test_r1_login_connection_error_aborts_range_with_one_login(real_call):
     assert FakeGarmin.total_login_calls() == 1
 
 
-def test_r1_privacy_protected_day_is_no_data_and_keeps_client(real_call, monkeypatch):
+def test_r1_privacy_protected_day_is_no_data_and_keeps_client(real_call, garmin):
     """R1-2: `privacyProtected: true` (the library's bare "Authentication error") is no_data."""
     privacy = GarminConnectAuthenticationError("Authentication error")  # api/health.py:143-144
     asked = summary_per_day(
-        monkeypatch, lambda day: privacy if day == "2026-01-10" else load("user_summary.json")
+        garmin, lambda day: privacy if day == "2026-01-10" else load("user_summary.json")
     )
 
     result = health.get_daily_summary("2026-01-09", "2026-01-11")
 
-    assert asked == ["2026-01-09", "2026-01-10", "2026-01-11"]
+    assert asked() == ["2026-01-09", "2026-01-10", "2026-01-11"]
     assert [d.get("error") for d in result["days"]] == [None, "no_data", None]
     assert result["days"][2]["steps"] is not None
     assert len(FakeGarmin.instances) == 1  # the client was not dropped
 
 
-def test_r1_rejected_token_mid_range_still_needs_login(real_call, monkeypatch):
+def test_r1_rejected_token_mid_range_still_needs_login(real_call, garmin):
     """R1-2 guard: a real 401 ("Authentication failed: ...") still aborts with login needed."""
     rejected = GarminConnectAuthenticationError("Authentication failed: 401 Unauthorized")
-    summary_per_day(monkeypatch, lambda day: rejected)
+    summary_per_day(garmin, lambda day: rejected)
 
     with pytest.raises(auth.GarminAuthRequired):
         health.get_daily_summary("2026-01-09", "2026-01-11")
@@ -545,15 +646,15 @@ def profile_failed(cause: BaseException | None) -> GarminConnectConnectionError:
     return chained(GarminConnectConnectionError(PROFILE_FAILED), cause)
 
 
-def assert_aborts_once_keeping_client(monkeypatch, error, message):
-    asked = summary_per_day(monkeypatch, lambda day: error)
+def assert_aborts_once_keeping_client(garmin, error, message):
+    asked = summary_per_day(garmin, lambda day: error)
 
     with pytest.raises(ToolError) as caught:
         call_tool("get_daily_summary", {"start_date": "2026-01-01", "end_date": "2026-01-31"})
 
     assert not isinstance(caught.value, UnexpectedToolError)
     assert str(caught.value).endswith(message)
-    assert asked == ["2026-01-01"]  # one abort, not 31 days marked unavailable
+    assert asked() == ["2026-01-01"]  # one abort, not 31 days marked unavailable
     assert len(FakeGarmin.instances) == 1
     assert auth._client is FakeGarmin.instances[0]  # kept: the tokens may well be fine
 
@@ -575,13 +676,27 @@ def chained(outer: BaseException, inner: BaseException) -> BaseException:
     ],
     ids=["no-cause", "r2a-503", "r2b-427", "r2b-nested-429"],
 )
-def test_r2_profile_failure_aborts_once_and_keeps_client(real_call, monkeypatch, cause):
-    assert_aborts_once_keeping_client(monkeypatch, profile_failed(cause), PROFILE_UNAVAILABLE_TEXT)
+def test_r2_profile_failure_aborts_once_and_keeps_client(real_call, garmin, cause):
+    assert_aborts_once_keeping_client(garmin, profile_failed(cause), PROFILE_UNAVAILABLE_TEXT)
 
 
-def test_r2_display_name_not_set_aborts_once_and_keeps_client(real_call, monkeypatch):
+def test_r2_display_name_not_set_aborts_once_and_keeps_client(real_call, garmin):
     assert_aborts_once_keeping_client(
-        monkeypatch,
+        garmin,
         GarminConnectConnectionError(NO_DISPLAY_NAME),
         NO_DISPLAY_NAME_TEXT,
     )
+
+
+# --- response cache (D7) -----------------------------------------------------------------
+
+
+def test_repeated_past_daily_summary_is_served_from_the_cache(real_call, garmin):
+    """get_daily_summary stays per day (D7); a repeated past range asks Garmin nothing new."""
+    asked = summary_per_day(garmin, lambda day: load("user_summary.json"))
+
+    first = health.get_daily_summary("2026-01-09", "2026-01-11")
+    second = health.get_daily_summary("2026-01-09", "2026-01-11")
+
+    assert asked() == ["2026-01-09", "2026-01-10", "2026-01-11"]
+    assert second == first

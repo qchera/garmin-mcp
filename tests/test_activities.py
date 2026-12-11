@@ -14,14 +14,8 @@ from conftest import (
 from garminconnect import GarminConnectConnectionError
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-from garmin_mcp import auth, shaping, tools
+from garmin_mcp import auth, cache, dates, shaping
 from garmin_mcp.tools import InvalidArgument, activities
-
-
-@pytest.fixture(autouse=True)
-def empty_type_cache(monkeypatch):
-    """Every test starts without cached activity types."""
-    monkeypatch.setattr(activities, "_type_ids", None)
 
 
 @pytest.fixture
@@ -48,7 +42,7 @@ def test_list_activities_passes_dates_without_type(garmin_calls):
 
     # The type is never sent: Garmin answers 400 for sub types such as strength_training.
     assert garmin_calls == [
-        ("get_activity_types", (), {}),
+        ("get_activity_types", (), {"cache": auth.STABLE}),
         ("get_activities_by_date", ("2026-01-01", "2026-01-31"), {}),
     ]
     assert [a["id"] for a in result["activities"]] == [1000000001]
@@ -97,7 +91,7 @@ def test_list_activities_limit(garmin_calls):
 
 
 def test_list_activities_end_defaults_to_today(garmin_calls, monkeypatch):
-    monkeypatch.setattr(tools, "today", lambda: date(2026, 1, 20))
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 20))
 
     activities.list_activities("2026-01-01")
 
@@ -148,8 +142,10 @@ def test_list_activities_accepts_limit_bounds(garmin_calls, limit):
 def test_get_activity_strength_includes_sets(garmin_calls):
     result = activities.get_activity(1000000002)
 
-    assert [c[0] for c in garmin_calls] == ["get_activity", "get_activity_exercise_sets"]
-    assert garmin_calls[0][1] == ("1000000002",)
+    assert garmin_calls == [
+        ("get_activity", ("1000000002",), {"cache": auth.STABLE}),
+        ("get_activity_exercise_sets", (1000000002,), {"cache": auth.STABLE}),
+    ]
     assert result["type"] == "strength_training"
     assert [s["order"] for s in result["sets"]] == [1, 2, 3, 4]
 
@@ -268,14 +264,71 @@ def test_list_activities_unknown_type_becomes_tool_error(mixed_calls):
     assert not isinstance(caught.value, UnexpectedToolError)
 
 
-def test_list_activities_fetches_types_once_and_only_when_filtering(mixed_calls):
+def test_list_activities_fetches_types_only_when_filtering(mixed_calls):
     activities.list_activities("2026-01-01", "2026-01-31")
     assert [c[0] for c in mixed_calls] == ["get_activities_by_date"]
 
     activities.list_activities("2026-01-01", "2026-01-31", "running")
-    activities.list_activities("2026-01-01", "2026-01-31", "cycling")
 
     assert [c[0] for c in mixed_calls].count("get_activity_types") == 1
+
+
+@pytest.fixture
+def real_call(token_dir, garmin):
+    """The real `auth.call` (FakeGarmin with saved tokens) serving MIXED_ACTIVITIES."""
+    write_token_file(str(token_dir), FRESH_TOKENS)
+    garmin.responses["get_activity_types"] = load("activity_types.json")
+    garmin.responses["get_activities_by_date"] = MIXED_ACTIVITIES
+    return garmin
+
+
+def test_list_activities_type_list_is_cached_by_auth_call(real_call):
+    """The type list is cached (policy STABLE): one Garmin call for several filtered calls."""
+    activities.list_activities("2026-01-01", "2026-01-31", "running")
+    activities.list_activities("2026-02-01", "2026-02-28", "cycling")
+    result = activities.list_activities("2026-03-01", "2026-03-31", "strength_training")
+
+    assert real_call.count("get_activity_types") == 1
+    assert [a["id"] for a in result["activities"]] == [7]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [GarminConnectConnectionError("503 Service Unavailable"), [], None],
+    ids=["unavailable", "empty", "none"],
+)
+def test_list_activities_failed_type_list_is_not_cached(real_call, answer, caplog):
+    """A failed or empty type list is asked again on the next filtered call, with a warning."""
+    real_call.responses["get_activity_types"] = answer
+
+    with caplog.at_level("WARNING", logger="garmin_mcp.tools.activities"):
+        first = activities.list_activities("2026-01-01", "2026-01-31", "running")
+        activities.list_activities("2026-01-01", "2026-01-31", "running")
+
+    assert real_call.count("get_activity_types") == 2
+    assert [a["id"] for a in first["activities"]] == [1]  # exact typeKey only
+    assert "activity types" in caplog.text
+
+
+def test_get_activity_by_id_is_cached_24_hours(real_call, monkeypatch):
+    """Owner's decision 11.12.2026 (R1-2 rejected): a workout is corrected in Garmin Connect,
+    if at all, before asking about it, so an activity and its sets are cached as STABLE (24 h):
+    a repeat an hour later asks Garmin nothing new; after 24 h both are fetched again."""
+    clock = [1000.0]
+    monkeypatch.setattr(cache, "_now", lambda: clock[0])
+    real_call.responses["get_activity"] = load("activity_strength.json")
+    real_call.responses["get_activity_exercise_sets"] = load("exercise_sets.json")
+
+    first = activities.get_activity(1000000002)
+    clock[0] += 60 * 60
+    assert activities.get_activity(1000000002) == first
+    assert real_call.count("get_activity") == 1
+    assert real_call.count("get_activity_exercise_sets") == 1
+
+    clock[0] = 1000.0 + 24 * 60 * 60
+    assert activities.get_activity(1000000002) == first
+    assert real_call.count("get_activity") == 2
+    assert real_call.count("get_activity_exercise_sets") == 2
 
 
 # F1: a missing activity (Garmin 404) is a readable tool error, with the id as context.
@@ -352,7 +405,6 @@ def test_list_activities_type_list_failure_falls_back_to_exact_key(failing_types
     assert "activity types" in caplog.text
     # Not cached: every filtered call tries the type list again.
     assert [c[0] for c in failing_types].count("get_activity_types") == 2
-    assert activities._type_ids is None
 
 
 @pytest.mark.parametrize(

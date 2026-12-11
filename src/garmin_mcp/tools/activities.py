@@ -19,7 +19,7 @@ from typing import Annotated, Any
 from garminconnect import Garmin
 from pydantic import Field
 
-from garmin_mcp import auth, shaping, tools
+from garmin_mcp import auth, dates, shaping, tools
 from garmin_mcp.tools import InvalidArgument, date_range
 
 MAX_RANGE_DAYS = 92
@@ -28,40 +28,35 @@ MAX_SEEN_EXERCISES = 20
 DEFAULT_FIT_DIR = "~/Health/garmin-fit"
 # A .fit of a long activity is a few MB; anything far bigger is not a real activity file.
 MAX_FIT_BYTES = 64 * 1024 * 1024
+# The Garmin parent type of strength_training; Garmin's server-side filter accepts only parent
+# types (verified 11.12.2026: same strength activities as the unfiltered list, D7).
+STRENGTH_PARENT_TYPE = "fitness_equipment"
 
 logger = logging.getLogger(__name__)
 
 
-# typeKey -> typeId of every Garmin activity type, fetched once per process on the first
-# filtered call (the list is the same for every account and rarely changes).
-_type_ids: dict[str, int] | None = None
-
-
 def _activity_type_ids() -> dict[str, int] | None:
-    """typeKey -> typeId from `get_activity_types`, cached for the process lifetime.
+    """typeKey -> typeId from `get_activity_types` (the same for every account, rarely changes:
+    cached for 24 hours by `auth.call`, policy STABLE).
 
     None when the list cannot be loaded (GarminNotFound, GarminUnavailable, an empty or
-    non-list answer):
-    nothing is cached and the caller filters by exact typeKey. Rate-limit, auth and login errors
-    propagate.
+    non-list answer): the caller filters by exact typeKey. Errors and empty answers are not
+    cached, so the next filtered call asks again. Rate-limit, auth and login errors propagate.
     """
-    global _type_ids
-    if _type_ids is None:
-        try:
-            raw = auth.call("get_activity_types")
-        except (auth.GarminNotFound, auth.GarminUnavailable) as error:
-            logger.warning("Could not load Garmin activity types: %s", type(error).__name__)
-            return None
-        ids = {
-            item["typeKey"]: item["typeId"]
-            for item in (raw if isinstance(raw, list) else [])
-            if isinstance(item, dict) and item.get("typeKey") and item.get("typeId") is not None
-        }
-        if not ids:
-            logger.warning("Garmin returned no usable activity types")
-            return None
-        _type_ids = ids
-    return _type_ids
+    try:
+        raw = auth.call("get_activity_types", cache=auth.STABLE)
+    except (auth.GarminNotFound, auth.GarminUnavailable) as error:
+        logger.warning("Could not load Garmin activity types: %s", type(error).__name__)
+        return None
+    ids = {
+        item["typeKey"]: item["typeId"]
+        for item in (raw if isinstance(raw, list) else [])
+        if isinstance(item, dict) and item.get("typeKey") and item.get("typeId") is not None
+    }
+    if not ids:
+        logger.warning("Garmin returned no usable activity types")
+        return None
+    return ids
 
 
 def list_activities(
@@ -79,7 +74,7 @@ def list_activities(
     loaded, only the exact typeKey matches. `limit` bounds are checked
     by the MCP SDK from the annotation (they appear in the input schema).
     """
-    start, end = date_range(start_date, end_date, MAX_RANGE_DAYS, default_end=tools.today())
+    start, end = date_range(start_date, end_date, MAX_RANGE_DAYS, default_end=dates.today())
 
     type_id = None
     if activity_type:
@@ -121,12 +116,14 @@ def get_activity(activity_id: Annotated[int, Field(ge=1)]) -> dict[str, Any]:
     account), so for strength the reps and per-exercise summary come from the sets.
     """
     try:
-        summary = shaping.activity_summary(auth.call("get_activity", str(activity_id)) or {})
+        summary = shaping.activity_summary(
+            auth.call("get_activity", str(activity_id), cache=auth.STABLE) or {}
+        )
     except auth.GarminNotFound as error:
         raise auth.GarminNotFound(f"activity id {activity_id}") from error
     if shaping.is_strength(summary):
         try:
-            sets = auth.call("get_activity_exercise_sets", activity_id)
+            sets = auth.call("get_activity_exercise_sets", activity_id, cache=auth.STABLE)
         except auth.GarminNotFound:
             # The activity exists; only its sets are missing. Return the summary without them.
             logger.warning("Garmin has no exercise sets for activity %s", activity_id)
@@ -180,7 +177,10 @@ def download_activity_fit(activity_id: Annotated[int, Field(ge=1)]) -> dict[str,
     """
     try:
         archive = auth.call(
-            "download_activity", str(activity_id), Garmin.ActivityDownloadFormat.ORIGINAL
+            "download_activity",
+            str(activity_id),
+            Garmin.ActivityDownloadFormat.ORIGINAL,
+            cache=False,  # a large binary, written to disk once anyway
         )
     except auth.GarminNotFound as error:
         raise auth.GarminNotFound(f"activity id {activity_id}") from error
@@ -212,6 +212,8 @@ def exercise_history(exercise: str, start_date: str, end_date: str | None = None
     `category` (e.g. BENCH_PRESS, which then returns every bench press variant, one row each),
     ignoring case and with spaces allowed for underscores. No per-activity calls: the numbers
     are Garmin's `summarizedExerciseSets` (they include any sets Garmin did not tag as warm-up).
+    Garmin filters by the parent type `fitness_equipment` (it refuses the sub type
+    `strength_training`, D7); every activity in that list whose sets match counts (HIIT too).
     """
     query = _exercise_key(exercise)
     if not query:
@@ -219,10 +221,18 @@ def exercise_history(exercise: str, start_date: str, end_date: str | None = None
             "exercise must name an exercise, e.g. 'incline_dumbbell_bench_press'."
         )
     start, end = date_range(
-        start_date, end_date, tools.MAX_YEAR_RANGE_DAYS, default_end=tools.today()
+        start_date, end_date, tools.MAX_YEAR_RANGE_DAYS, default_end=dates.today()
     )
 
-    raw = auth.call("get_activities_by_date", start.isoformat(), end.isoformat()) or []
+    raw = (
+        auth.call(
+            "get_activities_by_date",
+            start.isoformat(),
+            end.isoformat(),
+            activitytype=STRENGTH_PARENT_TYPE,
+        )
+        or []
+    )
     sessions: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in sorted(raw, key=lambda a: a.get("startTimeLocal") or ""):

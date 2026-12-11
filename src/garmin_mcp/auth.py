@@ -12,6 +12,11 @@ library cannot load into `GarminProfileUnavailable` (or `GarminNoDisplayName`), 
 resource (HTTP 404) into `GarminNotFound`, an empty or privacy-protected answer into
 `GarminNoData` and any other connection error into `GarminUnavailable`. Tools catch only these,
 never garminconnect's own error classes.
+
+`call()` also decides what goes into the in-memory response cache (`cache.py`, D7): answers of
+methods called by name, under the caller's `cache=` policy (see `call`). Callables are never
+cached. The cache is dropped with the client (Garmin rejected the tokens, or the token file
+changed).
 """
 
 import logging
@@ -19,7 +24,7 @@ import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from garminconnect import (
     Garmin,
@@ -30,6 +35,9 @@ from garminconnect import (
 )
 from garminconnect.client import token_file_path
 
+from garmin_mcp import cache as response_cache
+from garmin_mcp.cache import STABLE
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_TOKEN_DIR = "~/.garminconnect"
@@ -39,6 +47,9 @@ _client: Garmin | None = None
 # library writes the file by replacing it, so a new login by the owner changes both.
 _client_stamp: tuple[int, int] | None = None
 _client_lock = threading.Lock()
+
+# The `cache=` policy of `call()`: True (by the dates in the arguments), False, or STABLE.
+CachePolicy = bool | Literal["stable"]
 
 
 class GarminAuthRequired(Exception):
@@ -177,6 +188,7 @@ def get_client() -> Garmin:
             logger.info("Saved Garmin tokens changed since login; dropping the cached client")
             _client = None
             _client_stamp = None
+            response_cache.clear()
 
         if token_file is None:
             logger.info("No saved Garmin tokens in %s", directory)
@@ -205,25 +217,38 @@ def _drop_client(garmin: Garmin) -> None:
         if _client is garmin:
             _client = None
             _client_stamp = None
+            response_cache.clear()
 
 
-def call(fn: str | Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+def call(
+    fn: str | Callable[..., Any], /, *args: Any, cache: CachePolicy = True, **kwargs: Any
+) -> Any:
     """Call Garmin with the cached client: the single way tools reach Garmin.
 
     `fn` is a `Garmin` method name (`call("get_stats", day)`) or a callable that gets the client
     as its first argument (`call(lambda g, day: g.get_stats(day), day)`).
+
+    `cache` is the caller's caching policy for a method called by name (callables are never
+    cached): True (default) keeps the answer for 24 hours when every YYYY-MM-DD argument is at
+    least 2 days before today, else (yesterday, today, future, no date) for 10 minutes; STABLE
+    keeps it for 24 hours (answers that do not change: the activity type list); False does not
+    cache. Only successful, non-empty answers are
+    kept. The client is checked first, so a changed token file drops the cache before it is read.
 
     Raises GarminAuthRequired (chained to the library's error) when Garmin rejects the tokens,
     and drops the cached client so the next call logs in from the token file again. Raises
     GarminRateLimited (chained) on a rate limit, from the API call or from login, and keeps the
     client. The library's profile errors become GarminProfileUnavailable
     (`_PROFILE_FAILED_MESSAGE`, whatever its cause) or GarminNoDisplayName
-    (`_NO_DISPLAY_NAME_MESSAGE`), both chained, keeping the client. Any other connection error during login (a 404 included) becomes
-    GarminLoginFailed (chained). From the API call, raises GarminNotFound (chained) on HTTP 404
-    and GarminNoData (a GarminNotFound) on the library's "No data received from server" or a
-    privacy-protected answer, keeping the client. Every other connection error from the API call
-    becomes GarminUnavailable (chained) and keeps the client.
+    (`_NO_DISPLAY_NAME_MESSAGE`), both chained, keeping the client. Any other connection error
+    during login (a 404 included) becomes GarminLoginFailed (chained). From the API call, raises
+    GarminNotFound (chained) on HTTP 404 and GarminNoData (a GarminNotFound) on the library's
+    "No data received from server" or a privacy-protected answer, keeping the client. Every
+    other connection error from the API call becomes GarminUnavailable (chained) and keeps the
+    client.
     """
+    if cache not in (True, False, STABLE):
+        raise ValueError(f"unknown cache policy {cache!r}")
     try:
         garmin = get_client()
     except GarminConnectTooManyRequestsError as error:
@@ -233,6 +258,27 @@ def call(fn: str | Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         # A 404 during login is not "no such item": it is a login failure like any other.
         logger.warning("Garmin connection error during login: %s", error)
         raise GarminLoginFailed(str(error)) from error
+
+    key = response_cache.key(fn, args, kwargs) if cache and isinstance(fn, str) else None
+    if key is None:
+        return _call_garmin(garmin, fn, args, kwargs)
+
+    hit, found = response_cache.get(key)
+    if hit:
+        return found
+    value = _call_garmin(garmin, fn, args, kwargs)
+    if cache == STABLE:
+        ttl = response_cache.STABLE_TTL_SECONDS
+    else:
+        ttl = response_cache.ttl_seconds(args, kwargs)
+    response_cache.put(key, value, ttl, generation=found)
+    return value
+
+
+def _call_garmin(
+    garmin: Garmin, fn: str | Callable[..., Any], args: tuple, kwargs: dict[str, Any]
+) -> Any:
+    """One API call with the library's errors mapped to the domain ones (see `call`)."""
     try:
         if isinstance(fn, str):
             return getattr(garmin, fn)(*args, **kwargs)

@@ -9,7 +9,7 @@ from typing import ClassVar
 import pytest
 from garminconnect.client import token_file_path
 
-from garmin_mcp import auth, login_cli, server
+from garmin_mcp import auth, cache, login_cli, server
 
 EMAIL = "someone@example.com"
 PASSWORD = "fake-password-for-tests"
@@ -174,6 +174,66 @@ def fake_garmin(monkeypatch):
     monkeypatch.setattr(login_cli, "Garmin", FakeGarmin)
     monkeypatch.setattr(auth, "_client", None)
     return FakeGarmin
+
+
+@pytest.fixture(autouse=True)
+def empty_response_cache():
+    """Start every test with an empty `auth.call` response cache."""
+    cache.clear()
+
+
+class Recorder:
+    """Records the Garmin API calls FakeGarmin receives (see the `garmin` fixture).
+
+    `responses[method]` overrides the answer: a value, an exception to raise, or a callable
+    `(*args) -> value or exception`. Without one, a method answers `{"method", "args"}`.
+    """
+
+    METHODS = (
+        "download_activity",
+        "get_activities_by_date",
+        "get_activity",
+        "get_activity_exercise_sets",
+        "get_activity_types",
+        "get_body_composition",
+        "get_hrv_data_range",
+        "get_sleep_data",
+        "get_user_summary",
+    )
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.responses: dict[str, object] = {}
+
+    def count(self, method):
+        return sum(1 for c in self.calls if c[0] == method)
+
+    def first_args(self, method):
+        """The first argument of every call of `method`, in order (e.g. the days asked)."""
+        return [c[1][0] for c in self.calls if c[0] == method]
+
+    def method(self, name):
+        recorder = self
+
+        def fake(self, *args, **kwargs):
+            recorder.calls.append((name, args, kwargs))
+            response = recorder.responses.get(name, {"method": name, "args": list(args)})
+            if callable(response):
+                response = response(*args)
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        return fake
+
+
+@pytest.fixture
+def garmin(monkeypatch):
+    """FakeGarmin API methods that record their calls, for tests through the real `auth.call`."""
+    recorder = Recorder()
+    for name in Recorder.METHODS:
+        monkeypatch.setattr(FakeGarmin, name, recorder.method(name), raising=False)
+    return recorder
 
 
 @pytest.fixture

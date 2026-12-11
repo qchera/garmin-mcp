@@ -9,7 +9,7 @@ from conftest import assert_no_personal_data, call_tool, serve
 from garminconnect import Garmin
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-from garmin_mcp import auth, tools
+from garmin_mcp import auth, dates
 from garmin_mcp.tools import InvalidArgument, activities
 
 FIT_BYTES = b"\x0e\x10synthetic-fit-payload" * 10
@@ -39,7 +39,11 @@ def test_download_writes_single_fit_named_by_id(monkeypatch, fit_dir):
     result = activities.download_activity_fit(1000000002)
 
     assert calls == [
-        ("download_activity", ("1000000002", Garmin.ActivityDownloadFormat.ORIGINAL), {})
+        (
+            "download_activity",
+            ("1000000002", Garmin.ActivityDownloadFormat.ORIGINAL),
+            {"cache": False},  # a binary download is never cached
+        )
     ]
     path = fit_dir / "1000000002.fit"
     assert result == {"path": str(path), "size_bytes": len(FIT_BYTES)}
@@ -214,7 +218,13 @@ def history_calls(monkeypatch):
 def test_history_matches_sub_category_variants(history_calls, query):
     result = activities.exercise_history(query, "2026-01-01", "2026-01-31")
 
-    assert history_calls == [("get_activities_by_date", ("2026-01-01", "2026-01-31"), {})]
+    assert history_calls == [
+        (
+            "get_activities_by_date",
+            ("2026-01-01", "2026-01-31"),
+            {"activitytype": "fitness_equipment"},
+        )
+    ]
     assert result["count"] == 2
     assert result["sessions"] == [
         {
@@ -257,6 +267,22 @@ def test_history_exercise_without_sub_category_uses_category(history_calls):
 
     assert result["sessions"][0]["exercise"] == "LATERAL_RAISE"
     assert result["sessions"][0]["max_weight_kg"] is None
+
+
+def test_history_includes_non_strength_fitness_equipment_with_matching_sets(monkeypatch):
+    """Garmin filters by fitness_equipment (D7); any activity there with matching sets counts."""
+    hiit = _session(
+        1000000020,
+        "2026-01-21 18:00:00",
+        "HIIT",
+        [("BENCH_PRESS", "INCLINE_DUMBBELL_BENCH_PRESS", 1, 10, 100000.0, 10000.0)],
+        type_key="hiit",
+    )
+    serve(monkeypatch, [hiit, *SESSIONS])
+
+    result = activities.exercise_history("incline_dumbbell_bench_press", "2026-01-01", "2026-01-31")
+
+    assert [s["activity_id"] for s in result["sessions"]] == [1000000010, 1000000013, 1000000020]
 
 
 def test_history_no_match_lists_seen_exercises(history_calls):
@@ -315,7 +341,7 @@ def test_history_range_limit(history_calls):
 
 
 def test_history_end_defaults_to_today(history_calls, monkeypatch):
-    monkeypatch.setattr(tools, "today", lambda: date(2026, 1, 31))
+    monkeypatch.setattr(dates, "today", lambda: date(2026, 1, 31))
 
     activities.exercise_history("bench_press", "2026-01-01")
 

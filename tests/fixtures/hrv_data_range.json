@@ -1,0 +1,25 @@
+{
+  "userProfilePk": 98765433,
+  "hrvSummaries": [
+    {
+      "calendarDate": "2026-01-11",
+      "weeklyAvg": 50,
+      "lastNightAvg": 52,
+      "lastNight5MinHigh": 74,
+      "baseline": {"lowUpper": 38, "balancedLow": 42, "balancedUpper": 58, "markerValue": 0.45},
+      "status": "BALANCED",
+      "feedbackPhrase": "HRV_BALANCED_3",
+      "createTimeStamp": "2026-01-11T05:05:00.0"
+    },
+    {
+      "calendarDate": "2026-01-09",
+      "weeklyAvg": 48,
+      "lastNightAvg": 44,
+      "lastNight5MinHigh": 66,
+      "baseline": {"lowUpper": 38, "balancedLow": 42, "balancedUpper": 58, "markerValue": 0.38},
+      "status": "BALANCED",
+      "feedbackPhrase": "HRV_BALANCED_1",
+      "createTimeStamp": "2026-01-09T05:20:00.0"
+    }
+  ]
+}

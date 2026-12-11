@@ -108,8 +108,8 @@ null when not recorded, e.g. bodyweight or warm-up), duration_s (set length in s
 sets)."""
 
 DAILY_RANGE = """Dates are YYYY-MM-DD (local calendar days, both inclusive); end_date defaults to
-start_date (one day). At most 31 days per call (one Garmin request per day); split longer
-periods. Every day in the range gets an entry, so count is the number of days. A day Garmin
+start_date (one day). At most 31 days per call; split longer periods. Every day in the range
+gets an entry, so count is the number of days. A day Garmin
 cannot answer has all fields null and "error": "no_data" (Garmin has no data for that day, e.g.
 the watch was not worn) or "error": "unavailable" (Garmin failed for that day; retrying later
 may help). Days with data have no error field; a null field there means not measured, not zero."""
