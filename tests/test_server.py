@@ -25,9 +25,12 @@ def test_registers_exactly_the_known_tools():
         "exercise_history",
         "get_activity",
         "get_body_composition",
+        "get_daily_brief",
         "get_daily_summary",
         "get_hrv",
         "get_sleep",
+        "get_training_readiness",
+        "get_training_status",
         "list_activities",
     ]
 
@@ -59,7 +62,7 @@ def test_download_activity_fit_is_annotated_as_a_local_write():
 
 def test_per_day_descriptions_explain_error_markers():
     descriptions = {t.name: t.description for t in list_tools()}
-    for name in ("get_daily_summary", "get_sleep", "get_hrv"):
+    for name in ("get_daily_summary", "get_sleep", "get_hrv", "get_training_readiness"):
         assert '"no_data"' in descriptions[name]
         assert '"unavailable"' in descriptions[name]
 
@@ -80,6 +83,26 @@ def test_descriptions_mention_units():
     assert "GARMIN_FIT_DIR" in descriptions["download_activity_fit"]
     assert "kg" in descriptions["exercise_history"]
     assert "366 days" in descriptions["exercise_history"]
+
+
+NEW_D10_TOOLS = ("get_training_readiness", "get_training_status", "get_daily_brief")
+
+
+def test_d10_tools_are_read_only_and_offered_over_http():
+    """D10: the three new tools only read, so they are not `local_only`."""
+    local = {spec.fn.__name__ for spec in server.TOOLS if spec.local_only}
+    tools = {t.name: t for t in list_tools()}
+    for name in NEW_D10_TOOLS:
+        assert tools[name].annotations.read_only_hint is True, name
+        assert name not in local
+
+
+def test_d10_descriptions_mention_units_and_limits():
+    descriptions = {t.name: t.description for t in list_tools()}
+    assert "31 days" in descriptions["get_training_readiness"]
+    assert "minutes" in descriptions["get_training_readiness"]  # recovery_time_min
+    assert "YYYY-MM-DD" in descriptions["get_training_status"]
+    assert "YYYY-MM-DD" in descriptions["get_daily_brief"]
 
 
 def test_list_activities_schema():
@@ -106,6 +129,9 @@ VALID_ARGUMENTS = {
     "get_body_composition": {"start_date": "2026-01-01", "end_date": "2026-01-31"},
     "download_activity_fit": {"activity_id": 1},
     "exercise_history": {"exercise": "bench_press", "start_date": "2026-01-01"},
+    "get_training_readiness": {"start_date": "2026-01-01"},
+    "get_training_status": {"date": "2026-01-01"},
+    "get_daily_brief": {"date": "2026-01-01"},
 }
 
 

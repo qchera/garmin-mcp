@@ -70,6 +70,8 @@ services:
       # not other Docker networks, not the public IP (no `ports:`). See the header.
       GARMIN_MCP_HOST: 0.0.0.0
       GARMIN_MCP_PORT: "8000"
+      # dates.today() is the server's local date (brief default, cache finality, future days).
+      TZ: Europe/Kyiv
     user: "10001:10001"
     read_only: true
     tmpfs:

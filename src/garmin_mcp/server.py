@@ -151,6 +151,47 @@ Each measurement: date, weight_kg, bmi, body_fat_pct (%), muscle_mass_kg, bone_m
 body_water_pct (%), source (e.g. MANUAL, INDEX_SCALE). Values the scale did not measure are
 null. Days without a measurement are not listed."""
 
+READINESS_FIELDS = """date, computed_at (local time Garmin calculated it,
+YYYY-MM-DDTHH:MM:SS.s), score (0-100), level (e.g. LOW, MODERATE, HIGH), feedback_short and
+feedback_long (Garmin's feedback codes), sleep_score (0-100), recovery_time_min (recovery time
+left, minutes), recovery_time_change (Garmin's phrase for how it changed), acute_load (Garmin
+acute training load), hrv_weekly_avg (ms), valid_sleep (true when the night counted), factors:
+sleep_score, sleep_history, recovery_time, hrv, acute_load and stress_history, each
+{percent (0-100, the factor's contribution), feedback (e.g. GOOD, MODERATE)}."""
+
+GET_TRAINING_READINESS_DESCRIPTION = f"""Garmin training readiness, one entry per day: the
+morning value (after waking up when Garmin marks one, else the latest recalculation of the day).
+
+{DAILY_RANGE}
+
+Each day: {READINESS_FIELDS}"""
+
+GET_TRAINING_STATUS_DESCRIPTION = """Garmin training status for one day (date is YYYY-MM-DD);
+it already reflects the last weeks of load, call it for several dates to see a trend.
+
+Returns date (the day asked), status_date, status_code (Garmin's number) and status (Garmin's
+phrase, e.g. PRODUCTIVE_1), since (YYYY-MM-DD the status started), paused (true while
+training status is paused),
+fitness_trend (Garmin's trend code), load {acute and chronic (daily acute and chronic training
+load), chronic_min and chronic_max (the optimal chronic range), acwr (acute:chronic workload
+ratio), acwr_percent, acwr_status (e.g. OPTIMAL, HIGH)}, load_balance {date, aerobic_low,
+aerobic_high and anaerobic, each {load, target_min, target_max} (the last 4 weeks), feedback},
+vo2max {value, precise (ml/kg/min), date (YYYY-MM-DD of the estimate)}. status_date,
+load_balance.date and vo2max.date are when Garmin last computed each value: Garmin returns its
+latest record as of date, so they can be earlier than date if the watch did not sync; compare
+them before reading a trend across dates. A day Garmin cannot answer has all fields null and
+"error": "no_data" or "error": "unavailable"."""
+
+GET_DAILY_BRIEF_DESCRIPTION = """One day at a glance: date is YYYY-MM-DD and defaults to today,
+the server's local date (the time zone of the deployment); pass date explicitly when the
+user's own date matters, e.g. just after midnight.
+
+Returns date; sleep (the night ending on date, as in get_sleep); hrv (that night, as in
+get_hrv); training_readiness (date, as in get_training_readiness); yesterday (the day before
+date, as in get_daily_summary: steps, stress, body battery, resting HR); body_battery_at_wake
+(0-100, on date; null when unknown). A part Garmin cannot answer has all fields null and
+"error": "no_data" or "error": "unavailable"; the other parts are still returned."""
+
 DOWNLOAD_ACTIVITY_FIT_DESCRIPTION = """Download an activity's original .fit file (by id from
 list_activities) to the owner's computer.
 
@@ -193,6 +234,9 @@ TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(health.get_sleep, GET_SLEEP_DESCRIPTION),
     ToolSpec(health.get_hrv, GET_HRV_DESCRIPTION),
     ToolSpec(health.get_body_composition, GET_BODY_COMPOSITION_DESCRIPTION),
+    ToolSpec(health.get_training_readiness, GET_TRAINING_READINESS_DESCRIPTION),
+    ToolSpec(health.get_training_status, GET_TRAINING_STATUS_DESCRIPTION),
+    ToolSpec(health.get_daily_brief, GET_DAILY_BRIEF_DESCRIPTION),
 )
 
 

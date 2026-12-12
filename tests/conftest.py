@@ -206,6 +206,8 @@ class Recorder:
         "get_body_composition",
         "get_hrv_data_range",
         "get_sleep_data",
+        "get_training_readiness_range",
+        "get_training_status",
         "get_user_summary",
     )
 
