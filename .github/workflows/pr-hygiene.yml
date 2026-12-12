@@ -1,0 +1,81 @@
+# Git conventions from ~/.claude/CLAUDE.md, checked on every PR: PR title, branch name,
+# forbidden files, no Claude attribution. Copied from the repo-conventions skill.
+name: PR hygiene
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  title:
+    name: PR title — Conventional Commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Squash merge turns the PR title into the commit on main, so it must be type(scope): summary.
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            chore
+            docs
+            refactor
+            test
+            perf
+            style
+            build
+            ci
+            revert
+
+  conventions:
+    name: branch · files · attribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Branch name — Conventional Branch
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          # Dependabot branches (dependabot/npm_and_yarn/…) have their own format.
+          if [[ "$BRANCH" == dependabot/* ]]; then echo "Dependabot: skipped"; exit 0; fi
+          # Dots only in release versions; no double, leading or trailing hyphens.
+          if [[ "$BRANCH" =~ ^(feat|fix|hotfix|chore)/[a-z0-9]+(-[a-z0-9]+)*$ ]] \
+            || [[ "$BRANCH" =~ ^release/[a-z0-9]+([.-][a-z0-9]+)*$ ]]; then
+            echo "OK: $BRANCH"
+          else
+            echo "::error::Branch '$BRANCH' is not Conventional Branch: <feat|fix|hotfix|release|chore>/<words-with-hyphens>"
+            exit 1
+          fi
+      - name: No IDE or env files
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          bad=$(git diff --name-only --diff-filter=AM "origin/$BASE...HEAD" \
+            | grep -E '^(\.idea|\.vscode)/|(^|/)\.env($|\.)' | grep -vE '(^|/)\.env\.example$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::IDE or env files in the PR:"; echo "$bad"; exit 1
+          fi
+      - name: No Claude attribution (commits and PR body)
+        env:
+          BASE: ${{ github.base_ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # Same patterns as the local hook ~/.claude/hooks/commit-guard.mjs.
+          pattern='co-authored-by:[^\n]*(claude|anthropic)|noreply@anthropic\.com|generated (with|by) \[?claude|claude\.com/claude-code|claude-session:'
+          if git log --format='%H%n%B' "origin/$BASE..HEAD" | grep -inE "$pattern"; then
+            echo "::error::A commit names Claude as co-author or generator"; exit 1
+          fi
+          if printf '%s' "$PR_BODY" | grep -inE "$pattern"; then
+            echo "::error::The PR body names Claude as co-author or generator"; exit 1
+          fi
