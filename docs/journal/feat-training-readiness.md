@@ -16,13 +16,23 @@
 
 | Перевірка | Очікувано |
 |---|---|
-| `get_training_readiness` за 7 днів | 7 записів; Garmin викликано 1 раз; у записі `date, score, level, feedback, factors{sleep, recovery_time, hrv, acute_load, stress_history}`; порожній день — усі null + `"error": "no_data"` |
+| `get_training_readiness` за 7 днів | 7 записів; Garmin викликано 1 раз; у записі `date, computed_at (timestampLocal), score, level, feedback_short, feedback_long, sleep_score, recovery_time_min, recovery_time_change, acute_load, hrv_weekly_avg, valid_sleep, factors{sleep_score, sleep_history, recovery_time, hrv, acute_load, stress_history}` (кожен — `{percent, feedback}`); порожній день — усі null + `"error": "no_data"`; без `deviceId`/`userProfilePK` |
 | діапазон > 31 дня | `InvalidArgument` |
-| `get_training_status(date)` | статус, гостре/хронічне навантаження, VO2max; без персональних id |
+| `get_training_status(date)` | `status_code`, `status` (фраза Garmin), `since`, `paused`, `fitness_trend`, `load{acute, chronic, chronic_min, chronic_max, acwr, acwr_percent, acwr_status}`, `load_balance{aerobic_low, aerobic_high, anaerobic` — кожен `{load, target_min, target_max}`, `feedback}`, `vo2max{value, precise, date}`; запис основного пристрою (`primaryTrainingDevice`, інакше перший); без id пристрою (ключ мапи теж), `userId`, `recordedDevices`, акліматизації (висота) |
 | `get_daily_brief(date)` | `sleep`, `hrv`, `training_readiness` за `date`, `yesterday` (підсумок `date-1`), `body_battery_at_wake`; повторний виклик — 0 запитів до Garmin (кеш) |
 | частина брифу недоступна | інші частини повертаються; відсутня — з `error` (`no_data`/`unavailable`), як D6 |
 | HTTP / stdio | 10 / 11 інструментів |
 
+## Жива перевірка форм — 12.12.2026 (сервер, контейнер, лише ключі й типи)
+
+- `get_training_readiness_range(d-3, d)` → `list[4]`, **рівно один запис на день**; `get_training_readiness(d)` → `list[1]` з тими самими ключами. `inputContext` у всіх записах `None` — правило D10 п. 2 (`AFTER_WAKEUP_RESET`, інакше найновіший за `timestampLocal`) лишаємо, на цьому акаунті спрацьовує гілка «найновіший».
+- Ключі запису readiness: `acuteLoad, acwrFactorFeedback, acwrFactorPercent, calendarDate, deviceId, feedbackLong, feedbackShort, hrvFactorFeedback, hrvFactorPercent, hrvWeeklyAverage, inputContext, level, primaryActivityTracker, recoveryTime, recoveryTimeChangePhrase, recoveryTimeFactorFeedback, recoveryTimeFactorPercent, score, sleepHistoryFactorFeedback, sleepHistoryFactorPercent, sleepScore, sleepScoreFactorFeedback, sleepScoreFactorPercent, stressHistoryFactorFeedback, stressHistoryFactorPercent, timestamp, timestampLocal, userProfilePK, validSleep`. Персональні: `deviceId`, `userProfilePK`.
+- `get_training_status(d)` → dict: `mostRecentTrainingStatus{latestTrainingStatusData{<deviceId>: {...}}, recordedDevices[], lastPrimarySyncDate, showSelector, userId}`, `mostRecentTrainingLoadBalance{metricsTrainingLoadBalanceDTOMap{<deviceId>: {...}}, recordedDevices[], userId}`, `mostRecentVO2Max{generic{vo2MaxValue, vo2MaxPreciseValue, calendarDate, sport, subSport, maxMetCategory, fitnessAge*}, cycling, heatAltitudeAcclimation{... currentAltitude ...}, userId}`, `heatAltitudeAcclimationDTO`, `userId`. Мапи **ключовані id пристрою** (персональне — ключ не віддавати). `recordedDevices[]` має `deviceName`, `imageURL`. Великих масивів історії **немає** (відкрите питання закрите).
+- `trainingStatus` — число-код; зміст несе `trainingStatusFeedbackPhrase` (рядок). Віддаємо обидва.
+
+- `recoveryTime` — **хвилини** (перевірено 12.12.2026: за 11.12 запис із `timestampLocal` 11:26 мав 627 ≈ 10,5 год, Garmin Connect показував ~10 год; за 12.12 — 1, застосунок — 0 год). Поле віддаємо як `recovery_time_min`.
+- Єдиний запис дня — не обов'язково ранковий: за 11.12 `timestampLocal` 11:26, тобто це останній перерахунок, а не замір після пробудження.
+
 ## Відкриті питання
 
-- Чи є в `get_training_status` великі масиви історії, які варто не віддавати — вирішити після живої перевірки.
+Немає.
