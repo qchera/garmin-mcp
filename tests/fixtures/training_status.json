@@ -1,0 +1,148 @@
+{
+  "userId": 98765435,
+  "mostRecentVO2Max": {
+    "userId": 98765435,
+    "generic": {
+      "calendarDate": "2026-01-08",
+      "vo2MaxPreciseValue": 48.6,
+      "vo2MaxValue": 49.0,
+      "fitnessAge": null,
+      "fitnessAgeDescription": null,
+      "maxMetCategory": 0,
+      "sport": "RUNNING",
+      "subSport": "GENERIC"
+    },
+    "cycling": null,
+    "heatAltitudeAcclimation": {
+      "calendarDate": "2026-01-10",
+      "altitudeAcclimationDate": "2026-01-10",
+      "previousAltitudeAcclimationDate": "2026-01-09",
+      "heatAcclimationDate": "2026-01-10",
+      "previousHeatAcclimationDate": "2026-01-09",
+      "altitudeAcclimation": 0,
+      "previousAltitudeAcclimation": 0,
+      "heatAcclimationPercentage": 0,
+      "previousHeatAcclimationPercentage": 0,
+      "heatTrend": "ACCLIMATIZED",
+      "altitudeTrend": null,
+      "currentAltitude": 4321,
+      "previousAltitude": 4321,
+      "acclimationPercentage": 0,
+      "previousAcclimationPercentage": 0,
+      "altitudeAcclimationLocalTimestamp": "2026-01-10T08:00:00.0"
+    }
+  },
+  "mostRecentTrainingLoadBalance": {
+    "userId": 98765435,
+    "metricsTrainingLoadBalanceDTOMap": {
+      "1234567891": {
+        "calendarDate": "2026-01-03",
+        "deviceId": 1234567891,
+        "monthlyLoadAerobicLow": 11.0,
+        "monthlyLoadAerobicHigh": 22.0,
+        "monthlyLoadAnaerobic": 33.0,
+        "monthlyLoadAerobicLowTargetMin": 1,
+        "monthlyLoadAerobicLowTargetMax": 2,
+        "monthlyLoadAerobicHighTargetMin": 3,
+        "monthlyLoadAerobicHighTargetMax": 4,
+        "monthlyLoadAnaerobicTargetMin": 5,
+        "monthlyLoadAnaerobicTargetMax": 6,
+        "trainingBalanceFeedbackPhrase": "SECONDARY_DEVICE",
+        "primaryTrainingDevice": false
+      },
+      "1234567890": {
+        "calendarDate": "2026-01-10",
+        "deviceId": 1234567890,
+        "monthlyLoadAerobicLow": 612.5,
+        "monthlyLoadAerobicHigh": 210.5,
+        "monthlyLoadAnaerobic": 95.5,
+        "monthlyLoadAerobicLowTargetMin": 400,
+        "monthlyLoadAerobicLowTargetMax": 700,
+        "monthlyLoadAerobicHighTargetMin": 300,
+        "monthlyLoadAerobicHighTargetMax": 600,
+        "monthlyLoadAnaerobicTargetMin": 100,
+        "monthlyLoadAnaerobicTargetMax": 300,
+        "trainingBalanceFeedbackPhrase": "AEROBIC_HIGH_SHORTAGE",
+        "primaryTrainingDevice": true
+      }
+    },
+    "recordedDevices": [
+      {"deviceId": 1234567890, "imageURL": "https://example.invalid/test-watch.png", "deviceName": "Test Watch 1", "category": 0},
+      {"deviceId": 1234567891, "imageURL": "https://example.invalid/test-band.png", "deviceName": "Test Band 2", "category": 0}
+    ]
+  },
+  "mostRecentTrainingStatus": {
+    "userId": 98765435,
+    "latestTrainingStatusData": {
+      "1234567891": {
+        "calendarDate": "2026-01-03",
+        "sinceDate": "2025-12-20",
+        "weeklyTrainingLoad": null,
+        "trainingStatus": 4,
+        "timestamp": 1767427200000,
+        "deviceId": 1234567891,
+        "loadTunnelMin": null,
+        "loadTunnelMax": null,
+        "loadLevelTrend": null,
+        "sport": null,
+        "subSport": null,
+        "fitnessTrendSport": "RUNNING",
+        "fitnessTrend": 1,
+        "trainingStatusFeedbackPhrase": "SECONDARY_DEVICE",
+        "trainingPaused": true,
+        "acuteTrainingLoadDTO": {
+          "acwrPercent": 1,
+          "acwrStatus": "LOW",
+          "acwrStatusFeedback": "FEEDBACK_1",
+          "dailyTrainingLoadAcute": 1,
+          "maxTrainingLoadChronic": 1.0,
+          "minTrainingLoadChronic": 1.0,
+          "dailyTrainingLoadChronic": 1,
+          "dailyAcuteChronicWorkloadRatio": 0.1
+        },
+        "primaryTrainingDevice": false
+      },
+      "1234567890": {
+        "calendarDate": "2026-01-10",
+        "sinceDate": "2026-01-02",
+        "weeklyTrainingLoad": null,
+        "trainingStatus": 7,
+        "timestamp": 1768032000000,
+        "deviceId": 1234567890,
+        "loadTunnelMin": null,
+        "loadTunnelMax": null,
+        "loadLevelTrend": null,
+        "sport": null,
+        "subSport": null,
+        "fitnessTrendSport": "RUNNING",
+        "fitnessTrend": 2,
+        "trainingStatusFeedbackPhrase": "PRODUCTIVE_3",
+        "trainingPaused": false,
+        "acuteTrainingLoadDTO": {
+          "acwrPercent": 55,
+          "acwrStatus": "OPTIMAL",
+          "acwrStatusFeedback": "FEEDBACK_2",
+          "dailyTrainingLoadAcute": 420,
+          "maxTrainingLoadChronic": 460.5,
+          "minTrainingLoadChronic": 300.5,
+          "dailyTrainingLoadChronic": 380,
+          "dailyAcuteChronicWorkloadRatio": 1.1
+        },
+        "primaryTrainingDevice": true
+      }
+    },
+    "recordedDevices": [
+      {"deviceId": 1234567890, "imageURL": "https://example.invalid/test-watch.png", "deviceName": "Test Watch 1", "category": 0},
+      {"deviceId": 1234567891, "imageURL": "https://example.invalid/test-band.png", "deviceName": "Test Band 2", "category": 0}
+    ],
+    "showSelector": true,
+    "lastPrimarySyncDate": "2026-01-10"
+  },
+  "heatAltitudeAcclimationDTO": {
+    "calendarDate": "2026-01-10",
+    "altitudeAcclimation": 0,
+    "heatAcclimationPercentage": 0,
+    "currentAltitude": 4321,
+    "heatTrend": "ACCLIMATIZED"
+  }
+}

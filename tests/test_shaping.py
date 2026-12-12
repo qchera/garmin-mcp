@@ -323,3 +323,55 @@ def test_strength_details_empty_or_missing():
 def test_is_strength(activities):
     assert shaping.is_strength(shaping.activity_summary(activities[0]))
     assert not shaping.is_strength(shaping.activity_summary(activities[1]))
+
+
+# --- training readiness and status (D10): ids and personal fields stay out ----------------
+
+DEVICE_IDS = ("1234567890", "1234567891")
+
+
+def test_training_readiness_drops_personal_and_device_fields():
+    raw = load("training_readiness_range.json")[0]
+    entry = shaping.training_readiness(raw, raw["calendarDate"])
+    keys = set(walk_keys(entry))
+    text = json.dumps(entry)
+
+    for raw_only in (
+        "deviceId",
+        "userProfilePK",
+        "primaryActivityTracker",
+        "inputContext",
+        "timestamp",
+    ):
+        assert raw_only not in keys
+    assert str(raw["userProfilePK"]) not in text
+    assert raw["timestamp"] not in text  # the GMT time; only timestampLocal is kept
+    for device_id in DEVICE_IDS:
+        assert device_id not in text
+
+
+def test_training_status_drops_device_ids_user_ids_devices_and_acclimation():
+    raw = load("training_status.json")
+    status = shaping.training_status(raw, "2026-01-10")
+    keys = set(walk_keys(status))
+    text = json.dumps(status)
+
+    for device_id in DEVICE_IDS:
+        assert device_id not in keys  # the maps are keyed by device id
+        assert device_id not in text
+    assert str(raw["userId"]) not in text
+    for raw_only in ("deviceName", "imageURL", "Test Watch", "example.invalid", "4321"):
+        assert raw_only not in text
+    for raw_only in ("acclimat", "altitude", "heat"):
+        assert raw_only not in text.lower()
+    for raw_only in ("recordedDevices", "userId", "deviceId", "primaryTrainingDevice"):
+        assert raw_only not in keys
+
+
+def test_training_fixtures_carry_personal_fields():
+    """Guards the tests above: they only prove something while the fixtures hold the ids."""
+    readiness = load("training_readiness_range.json")
+    assert all("userProfilePK" in e and "deviceId" in e for e in readiness)
+    status = json.dumps(load("training_status.json"))
+    for needle in (*DEVICE_IDS, "userId", "deviceName", "imageURL", "currentAltitude"):
+        assert needle in status

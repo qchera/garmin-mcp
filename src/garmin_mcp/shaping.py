@@ -191,17 +191,19 @@ _STRESS_DURATIONS = {
 
 
 def _unless_empty(entry: dict[str, Any], keep_empty: bool) -> dict[str, Any] | None:
-    """`entry`, or None when it holds nothing but its date (a dict of nulls counts as null)
-    and `keep_empty` is false."""
+    """`entry`, or None when it holds nothing but its date (a dict of nulls, nested too, counts
+    as null) and `keep_empty` is false."""
     if keep_empty:
         return entry
-    has_data = any(
-        value is not None
-        and not (isinstance(value, dict) and all(v is None for v in value.values()))
-        for key, value in entry.items()
-        if key != "date"
-    )
+    has_data = any(not _is_null(value) for key, value in entry.items() if key != "date")
     return entry if has_data else None
+
+
+def _is_null(value: Any) -> bool:
+    """None, or a dict whose values are all null (recursively)."""
+    if isinstance(value, dict):
+        return all(_is_null(v) for v in value.values())
+    return value is None
 
 
 def _stress_level(value: Any) -> Any:
@@ -298,6 +300,116 @@ def hrv_night(
         "status": summary.get("status"),
         "baseline_low": baseline.get("balancedLow"),
         "baseline_upper": baseline.get("balancedUpper"),
+    }
+    return _unless_empty(entry, keep_empty)
+
+
+# Output factor name -> the prefix of Garmin's `<prefix>FactorPercent`/`<prefix>FactorFeedback`.
+_READINESS_FACTORS = {
+    "sleep_score": "sleepScore",
+    "sleep_history": "sleepHistory",
+    "recovery_time": "recoveryTime",
+    "hrv": "hrv",
+    "acute_load": "acwr",
+    "stress_history": "stressHistory",
+}
+
+
+def training_readiness(
+    raw: dict[str, Any] | None, day: str, *, keep_empty: bool = False
+) -> dict[str, Any] | None:
+    """Compact training readiness from one `get_training_readiness_range` entry; None for a day
+    without data, or every field but `date` null with `keep_empty`.
+
+    `computed_at` is Garmin's `timestampLocal` (local time of the calculation);
+    `recoveryTime` is minutes (verified 12.12.2026). Device and profile ids are dropped.
+    """
+    raw = raw or {}
+    entry = {
+        "date": day,
+        "computed_at": raw.get("timestampLocal"),
+        "score": raw.get("score"),
+        "level": raw.get("level"),
+        "feedback_short": raw.get("feedbackShort"),
+        "feedback_long": raw.get("feedbackLong"),
+        "sleep_score": raw.get("sleepScore"),
+        "recovery_time_min": raw.get("recoveryTime"),
+        "recovery_time_change": raw.get("recoveryTimeChangePhrase"),
+        "acute_load": raw.get("acuteLoad"),
+        "hrv_weekly_avg": raw.get("hrvWeeklyAverage"),
+        "valid_sleep": raw.get("validSleep"),
+        "factors": {
+            name: {
+                "percent": raw.get(f"{prefix}FactorPercent"),
+                "feedback": raw.get(f"{prefix}FactorFeedback"),
+            }
+            for name, prefix in _READINESS_FACTORS.items()
+        },
+    }
+    return _unless_empty(entry, keep_empty)
+
+
+def _primary_device_entry(device_map: Any) -> dict[str, Any]:
+    """The entry of a map keyed by device id with `primaryTrainingDevice`, else the first."""
+    entries = [v for v in (device_map or {}).values() if isinstance(v, dict)]
+    primary = [e for e in entries if e.get("primaryTrainingDevice")]
+    return (primary or entries or [{}])[0]
+
+
+def _load_target(balance: dict[str, Any], name: str) -> dict[str, Any]:
+    return {
+        "load": balance.get(f"monthlyLoad{name}"),
+        "target_min": balance.get(f"monthlyLoad{name}TargetMin"),
+        "target_max": balance.get(f"monthlyLoad{name}TargetMax"),
+    }
+
+
+def training_status(
+    raw: dict[str, Any] | None, day: str, *, keep_empty: bool = False
+) -> dict[str, Any] | None:
+    """Compact training status from `get_training_status`; None for a day without data, or every
+    field but `date` null with `keep_empty`.
+
+    Garmin keys the status and load-balance maps by device id: the primary training device's
+    entry is used (else the first), and the ids, `userId`, `recordedDevices` and heat/altitude
+    acclimation never reach the output.
+    """
+    raw = raw or {}
+    status = _primary_device_entry(
+        (raw.get("mostRecentTrainingStatus") or {}).get("latestTrainingStatusData")
+    )
+    load = status.get("acuteTrainingLoadDTO") or {}
+    balance = _primary_device_entry(
+        (raw.get("mostRecentTrainingLoadBalance") or {}).get("metricsTrainingLoadBalanceDTOMap")
+    )
+    vo2max = (raw.get("mostRecentVO2Max") or {}).get("generic") or {}
+    entry = {
+        "date": day,
+        "status_code": status.get("trainingStatus"),
+        "status": status.get("trainingStatusFeedbackPhrase"),
+        "since": status.get("sinceDate"),
+        "paused": status.get("trainingPaused"),
+        "fitness_trend": status.get("fitnessTrend"),
+        "load": {
+            "acute": load.get("dailyTrainingLoadAcute"),
+            "chronic": load.get("dailyTrainingLoadChronic"),
+            "chronic_min": load.get("minTrainingLoadChronic"),
+            "chronic_max": load.get("maxTrainingLoadChronic"),
+            "acwr": load.get("dailyAcuteChronicWorkloadRatio"),
+            "acwr_percent": load.get("acwrPercent"),
+            "acwr_status": load.get("acwrStatus"),
+        },
+        "load_balance": {
+            "aerobic_low": _load_target(balance, "AerobicLow"),
+            "aerobic_high": _load_target(balance, "AerobicHigh"),
+            "anaerobic": _load_target(balance, "Anaerobic"),
+            "feedback": balance.get("trainingBalanceFeedbackPhrase"),
+        },
+        "vo2max": {
+            "value": vo2max.get("vo2MaxValue"),
+            "precise": vo2max.get("vo2MaxPreciseValue"),
+            "date": vo2max.get("calendarDate"),
+        },
     }
     return _unless_empty(entry, keep_empty)
 

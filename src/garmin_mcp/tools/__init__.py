@@ -10,6 +10,8 @@ from garmin_mcp import dates
 # Longest range of the tools that cover it with one Garmin call (body composition, exercise
 # history): a year, leap day included.
 MAX_YEAR_RANGE_DAYS = 366
+# Longest range of `get_training_readiness` (one Garmin call per range, D10).
+MAX_READINESS_RANGE_DAYS = 31
 
 
 class InvalidArgument(ValueError):

@@ -4,6 +4,9 @@
 - get_sleep: per-night sleep stages, score, overnight HRV, resting HR.
 - get_hrv: per-night heart rate variability summary.
 - get_body_composition: weight and body composition measurements over a date range.
+- get_training_readiness: per-day training readiness score and its factors (D10).
+- get_training_status: Garmin's training status, load and VO2 max for one day (D10).
+- get_daily_brief: one day's sleep, HRV, readiness, the previous day's summary (D10).
 
 get_daily_summary and get_sleep make one Garmin call per day, get_hrv one call per range (D7);
 all three share one loop (`_per_day`) and cap the range at 31 days (Garmin rate-limits). Every
@@ -18,10 +21,11 @@ problem (`GarminAuthRequired`, `GarminLoginFailed`) or a profile failure
 
 import logging
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
 from garmin_mcp import auth, dates, shaping, tools
-from garmin_mcp.tools import date_range, each_day
+from garmin_mcp.tools import date_range, each_day, parse_date
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,7 @@ def _per_day(
     end_date: str | None,
     *,
     whole_range: bool = False,
+    max_days: int = MAX_DAILY_RANGE_DAYS,
 ) -> dict[str, Any]:
     """`{"count": n, key: entries}`: one shaped entry per day of the range (end defaults to
     start), with the D6 rules for days Garmin cannot answer.
@@ -60,7 +65,7 @@ def _per_day(
     GarminUnavailable `unavailable`. Every other error (GarminRateLimited, GarminAuthRequired,
     GarminLoginFailed, GarminProfileUnavailable) propagates and aborts the whole range.
     """
-    start, end = date_range(start_date, end_date, MAX_DAILY_RANGE_DAYS)
+    start, end = date_range(start_date, end_date, max_days)
     today = dates.today()
     asked = each_day(start, min(end, today)) if start <= today else []
     batches = [asked] if whole_range and asked else [[day] for day in asked]
@@ -106,6 +111,27 @@ def _hrv_range(first: str, last: str) -> dict[str, Any]:
     }
 
 
+WAKE_UP_CONTEXT = "AFTER_WAKEUP_RESET"
+
+
+def _morning_readiness(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The day's value among Garmin's recalculations: the one after waking up if any, else the
+    newest by `timestampLocal` (D10)."""
+    wake = [e for e in entries if e.get("inputContext") == WAKE_UP_CONTEXT]
+    return max(wake or entries, key=lambda e: e.get("timestampLocal") or "")
+
+
+def _readiness_range(first: str, last: str) -> dict[str, Any]:
+    """`get_training_readiness_range` entries by calendarDate, one per day; a non-list answer
+    counts as empty."""
+    raw = auth.call("get_training_readiness_range", first, last)
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("calendarDate"), str):
+            by_day.setdefault(item["calendarDate"], []).append(item)
+    return {day: _morning_readiness(entries) for day, entries in by_day.items()}
+
+
 def get_daily_summary(start_date: str, end_date: str | None = None) -> dict[str, Any]:
     """Daily summaries from `get_user_summary`, one Garmin call per day."""
     fetch = _each_day("get_user_summary")
@@ -132,3 +158,55 @@ def get_body_composition(start_date: str, end_date: str | None = None) -> dict[s
     raw = auth.call("get_body_composition", start.isoformat(), end.isoformat())
     measurements = shaping.body_composition(raw)
     return {"count": len(measurements), "measurements": measurements}
+
+
+def get_training_readiness(start_date: str, end_date: str | None = None) -> dict[str, Any]:
+    """Training readiness from one `get_training_readiness_range` call up to min(end, today),
+    none for a range wholly in the future (D10). A failure marks every asked day."""
+    return _per_day(
+        "days",
+        shaping.training_readiness,
+        _readiness_range,
+        start_date,
+        end_date,
+        whole_range=True,
+        max_days=tools.MAX_READINESS_RANGE_DAYS,
+    )
+
+
+def get_training_status(date: str) -> dict[str, Any]:
+    """Training status for one day from `get_training_status`, with the D6 markers: no data (or
+    a day after today, not asked for) is `no_data`, a connection error `unavailable`."""
+    day = parse_date(date, "date")
+    raw = None
+    error = NO_DATA
+    if day <= dates.today():
+        try:
+            raw = auth.call("get_training_status", day.isoformat())
+        except auth.GarminNotFound:
+            pass
+        except auth.GarminUnavailable:
+            logger.warning("Garmin failed for training status %s", day)
+            error = UNAVAILABLE
+    entry = shaping.training_status(raw, day.isoformat())
+    return entry or _null_entry(shaping.training_status, day.isoformat(), error)
+
+
+def get_daily_brief(date: str | None = None) -> dict[str, Any]:
+    """One day at a glance (D10): sleep, HRV and readiness of `date` (default today), the
+    previous day's summary and body battery at wake-up on `date`.
+
+    Built from the single tools, so it makes the same `auth.call` calls and shares their cache;
+    a part Garmin cannot answer carries its D6 `error`, the others still return.
+    """
+    day = dates.today() if date is None else parse_date(date, "date")
+    iso = day.isoformat()
+    yesterday, today_summary = get_daily_summary((day - timedelta(days=1)).isoformat(), iso)["days"]
+    return {
+        "date": iso,
+        "sleep": get_sleep(iso)["nights"][0],
+        "hrv": get_hrv(iso)["nights"][0],
+        "training_readiness": get_training_readiness(iso)["days"][0],
+        "yesterday": yesterday,
+        "body_battery_at_wake": today_summary["body_battery_at_wake"],
+    }

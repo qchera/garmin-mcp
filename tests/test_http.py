@@ -29,9 +29,12 @@ STDIO_TOOLS = [
     "exercise_history",
     "get_activity",
     "get_body_composition",
+    "get_daily_brief",
     "get_daily_summary",
     "get_hrv",
     "get_sleep",
+    "get_training_readiness",
+    "get_training_status",
     "list_activities",
 ]
 
@@ -157,10 +160,10 @@ def tool_names(client):
     return sorted(tool["name"] for tool in response.json()["result"]["tools"])
 
 
-def test_tools_list_over_http_has_seven_tools_without_the_download(client):
+def test_tools_list_over_http_has_ten_tools_without_the_download(client):
     names = tool_names(client)
 
-    assert len(names) == 7
+    assert len(names) == 10
     assert "download_activity_fit" not in names
     assert names == [name for name in STDIO_TOOLS if name != "download_activity_fit"]
 
@@ -180,9 +183,10 @@ def test_tools_call_get_hrv_returns_data_from_garmin(client, monkeypatch):
     assert calls == [("get_hrv_data_range", ("2026-01-11", "2026-01-11"), {})]
 
 
-def test_stdio_server_keeps_all_eight_tools():
+def test_stdio_server_keeps_all_eleven_tools():
     names = sorted(tool.name for tool in asyncio.run(server.mcp.list_tools()))
 
+    assert len(names) == 11
     assert names == STDIO_TOOLS
 
 
