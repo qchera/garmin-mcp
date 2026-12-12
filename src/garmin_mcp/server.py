@@ -182,7 +182,9 @@ latest record as of date, so they can be earlier than date if the watch did not 
 them before reading a trend across dates. A day Garmin cannot answer has all fields null and
 "error": "no_data" or "error": "unavailable"."""
 
-GET_DAILY_BRIEF_DESCRIPTION = """One day at a glance: date is YYYY-MM-DD and defaults to today.
+GET_DAILY_BRIEF_DESCRIPTION = """One day at a glance: date is YYYY-MM-DD and defaults to today,
+the server's local date (the time zone of the deployment); pass date explicitly when the
+user's own date matters, e.g. just after midnight.
 
 Returns date; sleep (the night ending on date, as in get_sleep); hrv (that night, as in
 get_hrv); training_readiness (date, as in get_training_readiness); yesterday (the day before

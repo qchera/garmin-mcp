@@ -48,3 +48,9 @@
 | # | Знахідка | Тест | Статус |
 |---|---|---|---|
 | 1 | `get_training_status` віддає лише `"date": day` і губить власні `calendarDate` запису статусу й запису балансу навантаження: якщо годинник не синхронізувався, Garmin повертає найсвіжіший старіший запис (`mostRecent*`), і він виглядає як виміряний на запитану дату | запис основного пристрою з `calendarDate` старшою за запитаний день → у виході `status_date` і `load_balance.date` дорівнюють власним датам записів (`test_training_status_keeps_the_dates_garmin_computed_each_part`, до виправлення — `KeyError: 'status_date'`) | виправлено, 408 passed |
+
+## Рецензія коду — раунд 2 (`/code-review medium`, PR #1, 12.12.2026)
+
+| # | Знахідка | Тест | Статус |
+|---|---|---|---|
+| 2 | `get_daily_brief()` без дати бере `dates.today()` = дата сервера; у Docker `TZ` не задано → UTC, і о 01:30 за Києвом бриф показує позавчорашню ніч (те саме зсуває «сьогодні» для кешу й майбутніх днів) | у `deploy/docker/compose.yaml` сервіс `garmin-mcp` має `TZ: Europe/Kyiv` (у базовому образі `python:3.12.16-slim-trixie` є `/usr/share/zoneinfo/Europe/Kyiv`, перевірено 12.12.2026); опис брифу каже, що типова дата — дата сервера (`tests/test_deploy.py::test_garmin_mcp_service_runs_in_the_owners_time_zone`, до виправлення — `AssertionError`, TZ відсутній) | виправлено, 409 passed; діє на сервері після `up -d --build` |
