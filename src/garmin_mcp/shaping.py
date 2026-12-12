@@ -371,7 +371,9 @@ def training_status(
     field but `date` null with `keep_empty`.
 
     Garmin keys the status and load-balance maps by device id: the primary training device's
-    entry is used (else the first), and the ids, `userId`, `recordedDevices` and heat/altitude
+    entry is used (else the first). `mostRecent*` is the latest record as of `day`, so
+    `status_date`, `load_balance.date` and `vo2max.date` keep the day Garmin computed each part
+    (earlier than `day` when the watch did not sync). The ids, `userId`, `recordedDevices` and heat/altitude
     acclimation never reach the output.
     """
     raw = raw or {}
@@ -385,6 +387,7 @@ def training_status(
     vo2max = (raw.get("mostRecentVO2Max") or {}).get("generic") or {}
     entry = {
         "date": day,
+        "status_date": status.get("calendarDate"),
         "status_code": status.get("trainingStatus"),
         "status": status.get("trainingStatusFeedbackPhrase"),
         "since": status.get("sinceDate"),
@@ -400,6 +403,7 @@ def training_status(
             "acwr_status": load.get("acwrStatus"),
         },
         "load_balance": {
+            "date": balance.get("calendarDate"),
             "aerobic_low": _load_target(balance, "AerobicLow"),
             "aerobic_high": _load_target(balance, "AerobicHigh"),
             "anaerobic": _load_target(balance, "Anaerobic"),

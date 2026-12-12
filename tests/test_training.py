@@ -275,6 +275,7 @@ def test_get_training_readiness_rejects_bad_dates_as_tool_error(
 
 STATUS_0110 = {
     "date": "2026-01-10",
+    "status_date": "2026-01-10",
     "status_code": 7,
     "status": "PRODUCTIVE_3",
     "since": "2026-01-02",
@@ -290,6 +291,7 @@ STATUS_0110 = {
         "acwr_status": "OPTIMAL",
     },
     "load_balance": {
+        "date": "2026-01-10",
         "aerobic_low": {"load": 612.5, "target_min": 400, "target_max": 700},
         "aerobic_high": {"load": 210.5, "target_min": 300, "target_max": 600},
         "anaerobic": {"load": 95.5, "target_min": 100, "target_max": 300},
@@ -301,6 +303,7 @@ STATUS_0110 = {
 NULL_LOAD = dict.fromkeys(STATUS_0110["load"])
 NULL_TARGET = {"load": None, "target_min": None, "target_max": None}
 NULL_BALANCE = {
+    "date": None,
     "aerobic_low": NULL_TARGET,
     "aerobic_high": NULL_TARGET,
     "anaerobic": NULL_TARGET,
@@ -327,6 +330,26 @@ def status_raw():
 def test_training_status_shape_takes_the_primary_device():
     """The primary device's entries come second in both maps, so this is not "the first"."""
     assert shaping.training_status(status_raw(), "2026-01-10") == STATUS_0110
+
+
+def test_training_status_keeps_the_dates_garmin_computed_each_part():
+    """`mostRecent*` is the latest record as of the asked day: after a week without a sync it
+    is older than `date`, so each part says when Garmin computed it (PR #1 review)."""
+    raw = status_raw()
+    primary = DEVICE_IDS[0]
+    raw["mostRecentTrainingStatus"]["latestTrainingStatusData"][primary]["calendarDate"] = (
+        "2026-01-08"
+    )
+    raw["mostRecentTrainingLoadBalance"]["metricsTrainingLoadBalanceDTOMap"][primary][
+        "calendarDate"
+    ] = "2026-01-06"
+
+    status = shaping.training_status(raw, "2026-01-15")
+
+    assert status["date"] == "2026-01-15"
+    assert status["status_date"] == "2026-01-08"
+    assert status["load_balance"]["date"] == "2026-01-06"
+    assert status["vo2max"]["date"] == "2026-01-08"
 
 
 def test_training_status_without_primary_flag_takes_the_first_entry():
