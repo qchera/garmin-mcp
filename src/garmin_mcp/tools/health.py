@@ -8,8 +8,10 @@
 - get_training_status: Garmin's training status, load and VO2 max for one day (D10).
 - get_daily_brief: one day's sleep, HRV, readiness, the previous day's summary (D10).
 
-get_daily_summary and get_sleep make one Garmin call per day, get_hrv one call per range (D7);
-all three share one loop (`_per_day`) and cap the range at 31 days (Garmin rate-limits). Every
+get_daily_summary, get_sleep and get_training_status make one Garmin call per day, get_hrv and
+get_training_readiness one call per range (D7, D10); all five share one loop (`_per_day`) and
+cap the range at 31 days (Garmin rate-limits; get_training_status covers one day).
+get_daily_brief combines the per-day tools for one day. Every
 day in the range gets an entry, so `count` is the number of days and gaps stay visible. A day Garmin cannot answer keeps all fields null plus an `error` marker:
 `no_data` (`auth.GarminNotFound`: a 404, the library's "No data received from server" or a
 privacy-protected day; an answer with nothing in it; or a day after today, which is not asked
@@ -54,7 +56,6 @@ def _per_day(
     end_date: str | None,
     *,
     whole_range: bool = False,
-    max_days: int = MAX_DAILY_RANGE_DAYS,
 ) -> dict[str, Any]:
     """`{"count": n, key: entries}`: one shaped entry per day of the range (end defaults to
     start), with the D6 rules for days Garmin cannot answer.
@@ -65,7 +66,7 @@ def _per_day(
     GarminUnavailable `unavailable`. Every other error (GarminRateLimited, GarminAuthRequired,
     GarminLoginFailed, GarminProfileUnavailable) propagates and aborts the whole range.
     """
-    start, end = date_range(start_date, end_date, max_days)
+    start, end = date_range(start_date, end_date, MAX_DAILY_RANGE_DAYS)
     today = dates.today()
     asked = each_day(start, min(end, today)) if start <= today else []
     batches = [asked] if whole_range and asked else [[day] for day in asked]
@@ -170,26 +171,16 @@ def get_training_readiness(start_date: str, end_date: str | None = None) -> dict
         start_date,
         end_date,
         whole_range=True,
-        max_days=tools.MAX_READINESS_RANGE_DAYS,
     )
 
 
 def get_training_status(date: str) -> dict[str, Any]:
-    """Training status for one day from `get_training_status`, with the D6 markers: no data (or
-    a day after today, not asked for) is `no_data`, a connection error `unavailable`."""
-    day = parse_date(date, "date")
-    raw = None
-    error = NO_DATA
-    if day <= dates.today():
-        try:
-            raw = auth.call("get_training_status", day.isoformat())
-        except auth.GarminNotFound:
-            pass
-        except auth.GarminUnavailable:
-            logger.warning("Garmin failed for training status %s", day)
-            error = UNAVAILABLE
-    entry = shaping.training_status(raw, day.isoformat())
-    return entry or _null_entry(shaping.training_status, day.isoformat(), error)
+    """Training status for one day from `get_training_status`, through `_per_day` (D6 markers;
+    a day after today is not asked for). The date is parsed first so an error names `date`."""
+    day = parse_date(date, "date").isoformat()
+    return _per_day("days", shaping.training_status, _each_day("get_training_status"), day, None)[
+        "days"
+    ][0]
 
 
 def get_daily_brief(date: str | None = None) -> dict[str, Any]:
