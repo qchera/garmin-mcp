@@ -53,6 +53,14 @@ services:
       - garmin-mcp
     security_opt:
       - no-new-privileges:true
+    # The default json-file driver has no size limit, and internet scanners hit the Funnel URL
+    # daily: cap each container's logs at 3 x 10 MB (~30 MB). A change here takes effect when
+    # the container is recreated (`up -d` does that when this config changes).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     mem_limit: 256m
     pids_limit: 200
     restart: unless-stopped
@@ -88,6 +96,13 @@ services:
         target: /data/garminconnect
         bind:
           create_host_path: false
+    # Every scanner request is a 401 line here: cap the logs at 3 x 10 MB (~30 MB), as for
+    # `tailscale` above.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     mem_limit: 256m
     pids_limit: 128
     restart: unless-stopped

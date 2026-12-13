@@ -38,6 +38,7 @@ claude.ai (сервери Anthropic) ──HTTPS──▶ Funnel ▶ вузол 
 - [`deploy/docker/compose.yaml`](../../deploy/docker/compose.yaml) — проєкт Compose `garmin-mcp`, два сервіси:
   - `tailscale` — офіційний образ `tailscale/tailscale`, у режимі userspace networking (мережевий стек Tailscale працює як звичайна програма, без пристрою `/dev/net/tun` і без `NET_ADMIN`), стан — у named volume;
   - `garmin-mcp` — образ із [`Dockerfile`](../../Dockerfile): користувач 10001, файлова система лише для читання, без capabilities, `no-new-privileges`; писати може лише в теку з токенами Garmin; Docker HEALTHCHECK опитує `/health`.
+  - логи обох контейнерів обмежено: 3 файли × 10 МБ (≈30 МБ на контейнер), бо типовий драйвер `json-file` розміру не обмежує, а сканери стукають у Funnel щодня.
 - [`deploy/docker/serve.json`](../../deploy/docker/serve.json) — конфігурація Serve/Funnel: HTTPS на 443 → `http://garmin-mcp:8000` (ім'я сервісу Compose, його розв'язує DNS Docker), `AllowFunnel` увімкнено. Тому Docker-`hostname` контейнера `tailscale` — `ts-garmin-mcp`, а не `garmin-mcp`: Docker прописує власне ім'я контейнера в його `/etc/hosts` з його ж IP, і `garmin-mcp` вело б контейнер `tailscale` сам на себе (502). Ім'я вузла в tailnet задає `TS_HOSTNAME=garmin-mcp`. `${TS_CERT_DOMAIN}` контейнер підставляє сам (`garmin-mcp.<tailnet>.ts.net`).
 - Funnel дозволено лише тегу `tag:garmin-mcp` ([`deploy/tailscale-policy-snippet.hujson`](../../deploy/tailscale-policy-snippet.hujson)). Вузол `realbaza` Funnel не отримує.
 
@@ -231,6 +232,7 @@ unset T                                                             # 7 інст
 | Сайт | `curl -sI https://realbaza.com.ua \| head -1` | як і раніше (200) |
 | Оновлення сайту | `systemctl list-timers realbaza-update.timer`; `journalctl -u realbaza-update --since "15 min ago" --no-pager \| tail` | таймер іде, запуски без помилок |
 | Логи | `sudo docker compose -f deploy/docker/compose.yaml logs --tail=100` | без tracebacks; ні токена, ні `Authorization` у логах |
+| Ліміт логів | `sudo docker inspect -f '{{.HostConfig.LogConfig}}' $(sudo docker compose -f deploy/docker/compose.yaml ps -q)` | для обох: `{json-file map[max-file:3 max-size:10m]}` |
 
 Якщо Garmin віддає 403 навіть з `GARMIN_API_IMPERSONATE=1` — зупиніться (`sudo docker compose … down`) і поверніться на етап A (Mac + Funnel, [`mac-tailscale.md`](mac-tailscale.md)).
 
@@ -300,6 +302,8 @@ sudo docker compose -f deploy/docker/compose.yaml restart garmin-mcp
 sudo docker compose -f deploy/docker/compose.yaml logs -f garmin-mcp
 sudo docker compose -f deploy/docker/compose.yaml logs --since 1h tailscale
 ```
+
+Логи кожного контейнера обмежено 3 файлами по 10 МБ (`logging:` у `compose.yaml`): старіші рядки Docker видаляє, тож `logs --since` сягає назад лише настільки, наскільки вистачає цих файлів. Нові налаштування логів діють лише для перестворених контейнерів — `up -d` перестворює їх сам, коли конфігурація змінилася.
 
 Уже за секунди після видачі сертифіката в логах `garmin-mcp` з'являються сканери: `/.env`, `/.git/HEAD`, `wp-admin` тощо, усі → 401. Ім'я вузла вони беруть із журналів Certificate Transparency. IP у кожному запиті — контейнера `tailscale` (172.x), а не сканера. Це очікувано. Лише справжній трафік:
 
