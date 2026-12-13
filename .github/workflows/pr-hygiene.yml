@@ -72,7 +72,7 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           # Same patterns as the local hook ~/.claude/hooks/commit-guard.mjs.
-          pattern='co-authored-by:[^\n]*(claude|anthropic)|noreply@anthropic\.com|generated (with|by) \[?claude|claude\.com/claude-code|claude-session:'
+          pattern='co-authored-by:.*(claude|anthropic)|noreply@anthropic\.com|generated (with|by) \[?claude|claude\.com/claude-code|claude-session:'
           if git log --format='%H%n%B' "origin/$BASE..HEAD" | grep -inE "$pattern"; then
             echo "::error::A commit names Claude as co-author or generator"; exit 1
           fi
