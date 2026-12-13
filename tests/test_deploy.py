@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 COMPOSE = Path(__file__).parent.parent / "deploy" / "docker" / "compose.yaml"
 
 
@@ -26,3 +28,20 @@ def test_garmin_mcp_service_runs_in_the_owners_time_zone():
     env = environment_block(service_block(COMPOSE.read_text(), "garmin-mcp"))
 
     assert re.search(r"^      TZ: \"?Europe/Kyiv\"?\s*$", env, re.MULTILINE), env
+
+
+@pytest.mark.parametrize("name", ["tailscale", "garmin-mcp"])
+def test_service_logs_are_capped(name):
+    """Docker's default json-file driver has no size limit, and internet scanners hit the
+    Funnel URL every day (each request is a 401 line in garmin-mcp's log), so on a VPS that
+    also runs the production site the logs would grow without bound. 3 files x 10 MB caps
+    each container at ~30 MB."""
+    service = service_block(COMPOSE.read_text(), name)
+
+    match = re.search(r"^    logging:\n((?:      .*\n|\s*\n)*)", service, re.MULTILINE)
+    assert match, f"{name} has no logging:"
+    logging = match.group(1)
+    assert re.search(r"^      driver: \"?json-file\"?\s*$", logging, re.MULTILINE), logging
+    assert re.search(r"^      options:\s*$", logging, re.MULTILINE), logging
+    assert re.search(r"^        max-size: \"10m\"\s*$", logging, re.MULTILINE), logging
+    assert re.search(r"^        max-file: \"3\"\s*$", logging, re.MULTILINE), logging
