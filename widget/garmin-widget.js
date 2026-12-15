@@ -375,9 +375,9 @@ function addRow(parent) {
   return row;
 }
 
-function addNext(parent, view, colors, size, lines) {
+function addNext(parent, view, colors, size, lines, scale = 0.75) {
   addLine(parent, view.nextLabel, Font.systemFont(11), colors.secondary);
-  addLine(parent, view.next || "Невідомо", Font.semiboldSystemFont(size), view.next ? colors.primary : colors.secondary, lines, 0.75);
+  addLine(parent, view.next || "Невідомо", Font.semiboldSystemFont(size), view.next ? colors.primary : colors.secondary, lines, scale);
 }
 
 function addFooter(parent, view, colors) {
@@ -389,18 +389,19 @@ function addFooter(parent, view, colors) {
   addLine(row, view.note || view.footer, Font.systemFont(10), view.note ? colors.attention : colors.secondary, 1, 0.7);
 }
 
-function addMetrics(parent, view, colors) {
+// `rowGap: null` makes the gaps flexible, so the rows spread over the height of the parent.
+function addMetrics(parent, view, colors, { labelSize = 11, valueSize = 12, titleGap = 5, rowGap = 6 } = {}) {
   if (view.metricsTitle) {
     addLine(parent, view.metricsTitle, Font.semiboldSystemFont(11), colors.secondary);
-    parent.addSpacer(5);
+    parent.addSpacer(titleGap);
   }
   view.metrics.forEach(([label, value], index) => {
-    if (index > 0) parent.addSpacer(6);
+    if (index > 0) parent.addSpacer(rowGap);
     const row = addRow(parent);
-    addLine(row, label, Font.systemFont(11), colors.secondary);
+    addLine(row, label, Font.systemFont(labelSize), colors.secondary);
     row.addSpacer(6);
     row.addSpacer();
-    addLine(row, value, Font.semiboldSystemFont(12), colors.primary, 1, 0.7);
+    addLine(row, value, Font.semiboldSystemFont(valueSize), colors.primary, 1, 0.7);
   });
 }
 
@@ -432,11 +433,11 @@ function layoutSmall(widget, view, colors) {
   addFooter(widget, view, colors);
 }
 
-function addHeadline(parent, view, colors) {
+function addHeadline(parent, view, colors, scale = 0.8) {
   const row = addRow(parent);
   addSymbol(row, view.headline.symbol, 18, colors[view.headline.tone]);
   row.addSpacer(6);
-  addLine(row, view.headline.words, Font.semiboldSystemFont(17), colors[view.headline.tone], 2);
+  addLine(row, view.headline.words, Font.semiboldSystemFont(17), colors[view.headline.tone], 2, scale);
   if (view.detail) {
     parent.addSpacer(2);
     addLine(parent, view.detail, Font.systemFont(12), colors.secondary, 2);
@@ -448,16 +449,18 @@ function layoutMedium(widget, view, colors) {
   body.layoutHorizontally();
   const left = body.addStack();
   left.layoutVertically();
-  addHeadline(left, view, colors);
+  // The text may shrink more than elsewhere: two-line texts must fit the height of the smallest iPhones.
+  addHeadline(left, view, colors, 0.5);
   left.addSpacer();
-  addNext(left, view, colors, 17, 2);
-  body.addSpacer();
+  // Stretches the column to all the width the metrics leave; a spacer beside it would take half.
+  addRow(left).addSpacer();
+  addNext(left, view, colors, 17, 2, 0.5);
   if (view.metrics.length > 0) {
     body.addSpacer(12);
     const right = body.addStack();
     right.layoutVertically();
     right.size = new Size(154, 0);
-    addMetrics(right, view, colors);
+    addMetrics(right, view, colors, { labelSize: 12, valueSize: 15, titleGap: 2, rowGap: null });
   }
   widget.addSpacer(6);
   addFooter(widget, view, colors);
