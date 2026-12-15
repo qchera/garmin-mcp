@@ -1,6 +1,7 @@
 # garmin-mcp HTTP server image (stage B on the Hetzner VPS, D9). Runbook: docs/deploy/hetzner.md.
 # No secrets in the image: GARMIN_MCP_TOKEN comes from an env_file at run time, the Garmin token
-# file from a bind mount at /data/garminconnect.
+# file from a bind mount at /data/garminconnect; the widget's reports (D11) go to the bind mount
+# /data/reports.
 #
 # Pattern: uv's multi-stage Docker guide (https://docs.astral.sh/uv/guides/integration/docker/),
 # non-editable install, only the venv is copied into the runtime stage, no uv at run time.
@@ -32,7 +33,7 @@ FROM ${PYTHON_IMAGE}
 RUN groupadd --system --gid 10001 garmin \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent \
        --shell /usr/sbin/nologin garmin \
-    && install -d -o 10001 -g 10001 -m 700 /data/garminconnect
+    && install -d -o 10001 -g 10001 -m 700 /data/garminconnect /data/reports
 
 COPY --from=builder /app/.venv /app/.venv
 

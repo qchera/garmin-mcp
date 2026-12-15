@@ -22,7 +22,8 @@
 # dir: `deploy` is not in the docker group (that is root-equivalent), so compose runs under sudo
 # and its CLI reads env_file as root.
 #   /etc/garmin-mcp/tailscale.env  TS_AUTHKEY
-#   /etc/garmin-mcp/env            GARMIN_MCP_TOKEN, GARMIN_API_IMPERSONATE=1
+#   /etc/garmin-mcp/env            GARMIN_MCP_TOKEN, GARMIN_API_IMPERSONATE=1; for the iPhone
+#                                  widget (D11) also GARMIN_WIDGET_TOKEN, GARMIN_WIDGET_CYCLE
 
 name: garmin-mcp
 
@@ -74,6 +75,8 @@ services:
       - /etc/garmin-mcp/env
     environment:
       GARMINTOKENS: /data/garminconnect
+      # The widget's reports (D11); nothing is written there without GARMIN_WIDGET_TOKEN.
+      GARMIN_REPORT_DIR: /data/reports
       # All interfaces of this container: the compose network and the host (via the bridge),
       # not other Docker networks, not the public IP (no `ports:`). See the header.
       GARMIN_MCP_HOST: 0.0.0.0
@@ -89,11 +92,18 @@ services:
     security_opt:
       - no-new-privileges:true
     volumes:
-      # The only writable path: the library rewrites the token file on every token refresh.
-      # Dir 700 and file 600, owned by 10001:10001; must exist (no auto-create as root).
+      # The only two writable paths (besides /tmp). Dirs 700, files 600, owned by 10001:10001;
+      # both must exist before `up` (no auto-create as root).
+      # Garmin tokens: the library rewrites the token file on every token refresh.
       - type: bind
         source: /var/lib/garmin-mcp/garminconnect
         target: /data/garminconnect
+        bind:
+          create_host_path: false
+      # The widget's reports of today and yesterday (health data).
+      - type: bind
+        source: /var/lib/garmin-mcp/reports
+        target: /data/reports
         bind:
           create_host_path: false
     # Every scanner request is a 401 line here: cap the logs at 3 x 10 MB (~30 MB), as for

@@ -10,7 +10,7 @@ Runbook для етапу B з рішення D9 ([`docs/DECISIONS.md`](../DECIS
 
 1. **Ніколи не запускайте `garmin-mcp-login` на сервері** (D8 п. 3): з березня 2026 Garmin обмежує скриптові входи через SSO, часто для всього акаунта. Токени Garmin створюються лише на Mac і копіюються.
 2. **Сайт не чіпаємо:** `/opt/realbaza/*`, `/etc/realbaza/*`, мережа `realbaza-web`, `cloudflared`, таймер `realbaza-update`, Cloudflare, вузол Tailscale `realbaza` і його тег `tag:realbaza`. У `compose.yaml` немає `ports:` і немає зовнішніх мереж — так і має лишатися (Docker обходить ufw, тому будь-який опублікований порт був би відкритий в інтернет).
-3. **Секрети** (`GARMIN_MCP_TOKEN`, ключ Tailscale, файл токенів Garmin) — не в чат, не в git, не в аргументи команд, не на скриншоти.
+3. **Секрети** (`GARMIN_MCP_TOKEN`, `GARMIN_WIDGET_TOKEN`, ключ Tailscale, файл токенів Garmin) — не в чат, не в git, не в аргументи команд, не на скриншоти.
 
 ## Як це влаштовано
 
@@ -20,7 +20,7 @@ claude.ai (сервери Anthropic) ──HTTPS──▶ Funnel ▶ вузол 
                                                       │ мережа Compose «garmin-mcp» (bridge, без ports:)
                                                       ▼
                                        контейнер garmin-mcp, 0.0.0.0:8000 у власному контейнері
-                                       (/mcp, /health) ──▶ інтернет: Garmin
+                                       (/mcp, /widget, /health) ──▶ інтернет: Garmin
 ```
 
 Контейнери мають кожен свій мережевий простір імен і спілкуються через окрему мережу Compose (bridge) `garmin-mcp`, тож кожен можна перезапустити окремо: рестарт `tailscale` не відрізає `garmin-mcp` від мережі.
@@ -37,7 +37,7 @@ claude.ai (сервери Anthropic) ──HTTPS──▶ Funnel ▶ вузол 
 
 - [`deploy/docker/compose.yaml`](../../deploy/docker/compose.yaml) — проєкт Compose `garmin-mcp`, два сервіси:
   - `tailscale` — офіційний образ `tailscale/tailscale`, у режимі userspace networking (мережевий стек Tailscale працює як звичайна програма, без пристрою `/dev/net/tun` і без `NET_ADMIN`), стан — у named volume;
-  - `garmin-mcp` — образ із [`Dockerfile`](../../Dockerfile): користувач 10001, файлова система лише для читання, без capabilities, `no-new-privileges`; писати може лише в теку з токенами Garmin; Docker HEALTHCHECK опитує `/health`.
+  - `garmin-mcp` — образ із [`Dockerfile`](../../Dockerfile): користувач 10001, файлова система лише для читання, без capabilities, `no-new-privileges`; писати може лише в теку з токенами Garmin і в теку звітів віджета; Docker HEALTHCHECK опитує `/health`.
   - логи обох контейнерів обмежено: 3 файли × 10 МБ (≈30 МБ на контейнер), бо типовий драйвер `json-file` розміру не обмежує, а сканери стукають у Funnel щодня.
 - [`deploy/docker/serve.json`](../../deploy/docker/serve.json) — конфігурація Serve/Funnel: HTTPS на 443 → `http://garmin-mcp:8000` (ім'я сервісу Compose, його розв'язує DNS Docker), `AllowFunnel` увімкнено. Тому Docker-`hostname` контейнера `tailscale` — `ts-garmin-mcp`, а не `garmin-mcp`: Docker прописує власне ім'я контейнера в його `/etc/hosts` з його ж IP, і `garmin-mcp` вело б контейнер `tailscale` сам на себе (502). Ім'я вузла в tailnet задає `TS_HOSTNAME=garmin-mcp`. `${TS_CERT_DOMAIN}` контейнер підставляє сам (`garmin-mcp.<tailnet>.ts.net`).
 - Funnel дозволено лише тегу `tag:garmin-mcp` ([`deploy/tailscale-policy-snippet.hujson`](../../deploy/tailscale-policy-snippet.hujson)). Вузол `realbaza` Funnel не отримує.
@@ -125,7 +125,7 @@ GARMIN_MCP_TOKEN=<токен з менеджера паролів>
 GARMIN_API_IMPERSONATE=1
 ```
 
-`GARMINTOKENS`, `GARMIN_MCP_HOST` і `GARMIN_MCP_PORT` задані в `compose.yaml` — у цей файл їх не пишіть. `GARMIN_API_IMPERSONATE=1` вмикаємо одразу: запити з IP дата-центру Garmin може відхиляти з 403 (D8 п. 4); як Garmin ставиться саме до IP Hetzner — **не перевірено**.
+`GARMINTOKENS`, `GARMIN_REPORT_DIR`, `GARMIN_MCP_HOST` і `GARMIN_MCP_PORT` задані в `compose.yaml` — у цей файл їх не пишіть. `GARMIN_API_IMPERSONATE=1` вмикаємо одразу: запити з IP дата-центру Garmin може відхиляти з 403 (D8 п. 4); як Garmin ставиться саме до IP Hetzner — **не перевірено**.
 
 Перевірка (лише назви, без значень):
 
@@ -172,6 +172,15 @@ sudo ls -la /var/lib/garmin-mcp/garminconnect    # drwx------ 10001 10001; -rw--
 ```
 
 Вміст файла на екран не виводьте. Теку `/var/lib/garmin-mcp/garminconnect` треба створити до запуску: `compose.yaml` не дає Docker створити її самому (вона була б від root, і сервер не зміг би оновлювати токени).
+
+### 5.3. Тека звітів віджета
+
+`compose.yaml` монтує її завжди, навіть якщо віджет не ввімкнено (тоді вона порожня), тож створіть її **до** `up`, з тим самим власником 10001:
+
+```bash
+sudo install -d -o 10001 -g 10001 -m 700 /var/lib/garmin-mcp/reports
+sudo ls -la /var/lib/garmin-mcp                  # garminconnect і reports: drwx------ 10001 10001
+```
 
 ## 6. Запуск
 
@@ -277,7 +286,49 @@ sudo docker compose -f deploy/docker/compose.yaml up -d --build
 sudo docker image prune -f                # прибрати старі шари образу garmin-mcp
 ```
 
+**Перше оновлення до версії з віджетом (D11):** спершу створіть `/var/lib/garmin-mcp/reports` (крок 5.3), навіть якщо віджет не вмикаєте, — без неї `up` впаде.
+
 Оновлення образу Tailscale — змініть тег `tailscale/tailscale:v…` у `compose.yaml` (через PR), потім те саме `up -d`. Стан вузла лишається у volume.
+
+### Віджет на iPhone (D11)
+
+Потрібен код із `/widget`. Порядок важливий: тека — **до** `up`, інакше `garmin-mcp` не стартує («bind source path does not exist»).
+
+1. На Mac: `uv run garmin-mcp-token` → менеджер паролів (запис «garmin-mcp widget token»). Це має бути **інший** токен, ніж `GARMIN_MCP_TOKEN`.
+2. На сервері — тека звітів (якщо її ще немає, крок 5.3):
+
+   ```bash
+   sudo install -d -o 10001 -g 10001 -m 700 /var/lib/garmin-mcp/reports
+   ```
+
+3. `sudo nano /etc/garmin-mcp/env` → додайте два рядки (назви тренувань — як у Garmin, у порядку виконання, без лапок):
+
+   ```ini
+   GARMIN_WIDGET_TOKEN=<токен віджета з менеджера паролів>
+   GARMIN_WIDGET_CYCLE=A1,B1,A2,B2
+   ```
+
+   `GARMIN_REPORT_DIR` уже задано в `compose.yaml`.
+4. Оновіть код і перестворіть контейнер (`env_file` читається лише під час створення, `restart` його не перечитає):
+
+   ```bash
+   cd /opt/garmin-mcp && git pull --ff-only
+   sudo docker compose -f deploy/docker/compose.yaml up -d --build --force-recreate garmin-mcp
+   sudo docker compose -f deploy/docker/compose.yaml ps            # garmin-mcp: (healthy)
+   ```
+
+5. Перевірка з Mac (`URL` і `R` — з кроку 7):
+
+   ```bash
+   read -s W            # окремою командою: вставте токен віджета, Enter
+   curl -s -w ' %{http_code}\n' "$URL/widget" $R -H "Authorization: Bearer $W"                  # JSON 200
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST "$URL/mcp" $R -H "Authorization: Bearer $W"  # 401
+   unset W
+   ```
+
+   503 з `login_required`, `rate_limited` чи `unavailable` — Garmin не відповів, а збереженого звіту ще немає.
+
+У `/var/lib/garmin-mcp/reports/reports.json` лежать звіти за сьогодні і за вчора — **дані про здоров'я**; вміст у чат і на скриншоти не виводьте. Вимкнути віджет: приберіть обидва рядки з `/etc/garmin-mcp/env`, `up -d --force-recreate garmin-mcp`, потім `sudo rm /var/lib/garmin-mcp/reports/reports.json`. Саму теку лишіть: `compose.yaml` її монтує.
 
 ### Ротація токена доступу
 
@@ -320,9 +371,10 @@ sudo docker compose -f deploy/docker/compose.yaml logs --since 1h garmin-mcp | g
 | Funnel відповідає 502 | `tailscale` не дістає `http://garmin-mcp:8000`: `… ps` (`garmin-mcp` `healthy`?), `… logs garmin-mcp`; обидва сервіси мають бути в мережі `garmin-mcp` (`sudo docker network inspect garmin-mcp_garmin-mcp`); `… exec tailscale getent hosts garmin-mcp` має дати IP контейнера `garmin-mcp`, а не самого `tailscale` (інакше в `tailscale` знову `hostname: garmin-mcp`). |
 | `000` з Mac у tailnet | MagicDNS веде на tailnet-IP вузла, а доступу до `tag:garmin-mcp` в учасників немає (свідомо). Перевіряйте з `--resolve` на IP з `dig @1.1.1.1` (крок 7) або з пристрою поза tailnet. |
 | 401 | Немає заголовка або токен інший (у конекторі — API key без `Bearer`, Send as `Authorization: Bearer`); після зміни `/etc/garmin-mcp/env` — `up -d --force-recreate garmin-mcp`. |
-| `garmin-mcp` перезапускається з кодом 2 | `GARMIN_MCP_TOKEN` відсутній чи коротший за 32 символи — `… logs garmin-mcp`. |
+| `garmin-mcp` перезапускається з кодом 2 | `GARMIN_MCP_TOKEN` відсутній чи коротший за 32 символи; або `GARMIN_WIDGET_TOKEN` короткий чи такий самий, як основний; або `GARMIN_WIDGET_CYCLE` порожній чи з повтором — `… logs garmin-mcp` називає змінну. |
+| У логах `Could not save the reports` | Права на теку звітів: `sudo chown -R 10001:10001 /var/lib/garmin-mcp/reports`, тека 700. Віджет працює, але після перезапуску збереженого звіту не буде. |
 | `Permission denied` на файлі токенів | `sudo chown -R 10001:10001 /var/lib/garmin-mcp/garminconnect`, тека 700, файл 600. |
-| `up` падає: bind source path does not exist | Не створено `/var/lib/garmin-mcp/garminconnect` — крок 5. |
+| `up` падає: bind source path does not exist | Не створено `/var/lib/garmin-mcp/garminconnect` або `/var/lib/garmin-mcp/reports` — кроки 5.2 і 5.3. |
 | 403 від Garmin | Перевірте `GARMIN_API_IMPERSONATE=1` в env і `--force-recreate`. Не допомогло — Garmin блокує IP: зупиніться, етап A. |
 | 429 від Garmin (rate limit) | Зачекайте; коротші діапазони дат. **Не** «лікуйте» входом на сервері. |
 | Вузол просить авторизацію знову | Зник volume `garmin-mcp_tailscale-state`: новий одноразовий ключ (крок 1.3) у `tailscale.env`, `up -d`; старий вузол видаліть в адмінці. |

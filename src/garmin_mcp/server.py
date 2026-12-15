@@ -245,12 +245,38 @@ def _register(server: MCPServer, spec: ToolSpec) -> None:
     server.tool(description=spec.description, annotations=spec.annotations)(_tool_errors(spec.fn))
 
 
-def build_server(*, remote: bool) -> MCPServer:
-    """The "garmin" server with every tool (stdio) or without the `local_only` ones (HTTP)."""
+def _observed(
+    fn: Callable[..., dict[str, Any]], observer: Callable[[dict[str, Any]], None]
+) -> Callable[..., dict[str, Any]]:
+    """`fn` that also hands its result to `observer`, whose failure never reaches the caller."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = fn(*args, **kwargs)
+        try:
+            observer(result)
+        except Exception as error:  # noqa: BLE001 - the tool must answer whatever happens here
+            logger.warning("Could not store the daily report: %s", type(error).__name__)
+        return result
+
+    return wrapper
+
+
+def build_server(
+    *, remote: bool, on_daily_brief: Callable[[dict[str, Any]], None] | None = None
+) -> MCPServer:
+    """The "garmin" server with every tool (stdio) or without the `local_only` ones (HTTP).
+
+    `on_daily_brief` gets every `get_daily_brief` result (the HTTP server stores the widget's
+    report from it, D11); the tool itself does not change.
+    """
     server = MCPServer("garmin", instructions=REMOTE_INSTRUCTIONS if remote else STDIO_INSTRUCTIONS)
     for spec in TOOLS:
-        if not (remote and spec.local_only):
-            _register(server, spec)
+        if remote and spec.local_only:
+            continue
+        if on_daily_brief is not None and spec.fn is health.get_daily_brief:
+            spec = spec._replace(fn=_observed(spec.fn, on_daily_brief))
+        _register(server, spec)
     return server
 
 
