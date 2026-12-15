@@ -41,7 +41,6 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-import anyio.to_thread
 import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette import status
@@ -232,7 +231,7 @@ def build_app(token: str, widget: WidgetConfig | None = None) -> ASGIApp:
 
         async def widget_route(request: Request) -> Response:
             try:
-                body, code = await anyio.to_thread.run_sync(data.answer), 200
+                body, code = await data.answer(), 200
             except widget_data.Unavailable as error:
                 body, code = {"error": error.code}, 503
             return JSONResponse(body, status_code=code, headers={"Cache-Control": "no-store"})

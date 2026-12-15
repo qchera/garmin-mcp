@@ -1,7 +1,8 @@
 """The widget's stored daily reports (D11): one JSON file, at most today's and yesterday's record.
 
 A record is `{"report": <the day's report, see REPORT_FIELDS>, "last_workout": {"name", "date"}
-or None}`. `ReportStore` keeps the records in memory and mirrors them to
+or None, "listed_at": when Garmin last listed the workouts that day, or None}`. A file written
+before `listed_at` was added is read as None. `ReportStore` keeps the records in memory and mirrors them to
 `<directory>/reports.json` (mode 600, temporary file + atomic replace), so they survive a restart;
 without a directory they live in memory only. Records older than yesterday are neither returned
 nor written again.
@@ -45,6 +46,11 @@ REPORT_FIELDS: dict[str, tuple[str, ...]] = {
 Record = dict[str, Any]
 
 
+def new_record(report: dict[str, Any], last_workout: dict[str, str] | None) -> Record:
+    """The record of a day whose workouts are not listed yet (`last_workout`: known before)."""
+    return {"report": report, "last_workout": last_workout, "listed_at": None}
+
+
 def _check(condition: bool) -> None:
     if not condition:
         raise ValueError("unexpected content")
@@ -54,15 +60,22 @@ def _check_number(value: Any) -> None:
     _check(value is None or (isinstance(value, int | float) and not isinstance(value, bool)))
 
 
+def _check_time(value: Any) -> None:
+    _check(isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None)
+
+
 def _checked(day: str, record: Any) -> Record:
     """`record` if it has exactly the stored shape; ValueError otherwise."""
     dates.parse(day)
-    _check(isinstance(record, dict) and set(record) == {"report", "last_workout"})
+    _check(isinstance(record, dict))
+    record = {"listed_at": None, **record}
+    _check(set(record) == {"report", "last_workout", "listed_at"})
     report, workout = record["report"], record["last_workout"]
     _check(isinstance(report, dict) and set(report) == set(REPORT_FIELDS))
     _check(report["date"] == day and report["verdict"] in VERDICTS)
-    _check(isinstance(report["generated_at"], str))
-    _check(datetime.fromisoformat(report["generated_at"]).tzinfo is not None)
+    _check_time(report["generated_at"])
+    if record["listed_at"] is not None:
+        _check_time(record["listed_at"])
     _check(isinstance(report["reasons"], list))
     _check(all(isinstance(reason, str) for reason in report["reasons"]))
     _check_number(report["recovery_min"])

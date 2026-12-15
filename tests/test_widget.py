@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timedelta
 
 import anyio
+import anyio.lowlevel
 import pytest
 from conftest import FRESH_TOKENS, call_tool, write_token_file
 from garminconnect import (
@@ -168,6 +169,28 @@ def ok(client):
     response = get(client)
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def settle():
+    """Wait for the refresh that a request started in the background."""
+    for thread in threading.enumerate():
+        if thread.name == "garmin-widget-refresh":
+            thread.join(5)
+            assert not thread.is_alive()
+
+
+def refreshed(client):
+    """The answer after the refresh that this request starts, if one is due."""
+    get(client)
+    settle()
+    return ok(client)
+
+
+@pytest.fixture(autouse=True)
+def no_refresh_outlives_the_test(monkeypatch):
+    """Runs before monkeypatch is undone: a late thread must not meet the real Garmin or HOME."""
+    yield
+    settle()
 
 
 def stored(report_dir):
@@ -333,7 +356,7 @@ def test_without_a_report_dir_one_warning_and_memory_only(monkeypatch, caplog, d
     clock.forward(hours=4)
     day.down()
 
-    assert ok(client)["stale"] is True
+    assert refreshed(client)["stale"] is True
     warnings = [r for r in caplog.records if "GARMIN_REPORT_DIR" in r.getMessage()]
     assert len(warnings) == 1
 
@@ -448,21 +471,21 @@ def test_no_cycle_workout_gives_nulls(client, day):
 def test_full_report_is_reused_for_3_hours_and_workouts_for_10_minutes(client, day, clock):
     first = ok(client)
     clock.forward(minutes=9)
-    ok(client)
+    refreshed(client)
     assert (day.briefs(), day.lists()) == (1, 1)
 
     clock.forward(minutes=2)
     day.activities = [activity("B1", TODAY, time="09:35:00")]
-    body = ok(client)
+    body = refreshed(client)
     assert (day.briefs(), day.lists()) == (1, 2)
     assert (body["next_workout"], body["trained_today"]) == ("A2", True)
     assert body["generated_at"] == first["generated_at"]
 
     clock.forward(hours=2, minutes=48)
-    ok(client)
+    refreshed(client)
     assert day.briefs() == 1
     clock.forward(minutes=1)
-    body = ok(client)
+    body = refreshed(client)
     assert day.briefs() == 2
     assert body["generated_at"] != first["generated_at"]
 
@@ -474,11 +497,11 @@ def test_full_report_without_body_battery_is_reused_for_30_minutes(client, day, 
     day.up()
 
     clock.forward(minutes=29)
-    assert ok(client)["body_battery"] is None
+    assert refreshed(client)["body_battery"] is None
     assert day.briefs() == 1
 
     clock.forward(minutes=1)
-    body = ok(client)
+    body = refreshed(client)
     assert day.briefs() == 2
     assert (body["body_battery"], body["verdict"]) == (90, "hard")
 
@@ -489,7 +512,7 @@ def test_incomplete_report_does_not_replace_a_full_one_without_body_battery(clie
     clock.forward(minutes=31)
     day.sleep_min = None
 
-    assert ok(client) == first
+    assert refreshed(client) == first
 
 
 @pytest.mark.parametrize("missing", ["score", "sleep_min", "hrv"])
@@ -499,13 +522,13 @@ def test_incomplete_report_lives_only_in_the_d7_cache(client, day, clock, missin
     summaries = day.garmin.count("get_user_summary")
 
     clock.forward(minutes=9)
-    again = ok(client)
+    again = refreshed(client)
     assert day.garmin.count("get_user_summary") == summaries
     assert again["generated_at"] == first["generated_at"]
 
     clock.forward(minutes=2)
     setattr(day, missing, 70)
-    assert ok(client)["verdict"] is not None
+    assert refreshed(client)["verdict"] is not None
     assert day.garmin.count("get_user_summary") > summaries
 
 
@@ -549,7 +572,10 @@ def test_concurrent_requests_ask_garmin_once(day, clock):
 
     day.garmin.responses["get_training_readiness_range"] = slow
     answers = []
-    threads = [threading.Thread(target=lambda: answers.append(service.answer())) for _ in range(8)]
+    threads = [
+        threading.Thread(target=lambda: answers.append(asyncio.run(service.answer())))
+        for _ in range(8)
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -568,7 +594,7 @@ def test_failure_with_a_report_of_today_is_stale(client, day, clock, error, code
     clock.forward(hours=4)
     day.down(error)
 
-    assert ok(client) == {**first, "stale": True}
+    assert refreshed(client) == {**first, "stale": True}
 
 
 @pytest.mark.parametrize(("error", "code"), FAILURES)
@@ -598,7 +624,7 @@ def test_an_unavailable_part_does_not_replace_todays_report(client, day, clock, 
     clock.forward(hours=4)
     day.down(methods=[method])
 
-    assert ok(client) == {**first, "stale": True}
+    assert refreshed(client) == {**first, "stale": True}
 
 
 def test_a_lost_body_battery_keeps_the_morning_value(client, day, clock):
@@ -606,7 +632,7 @@ def test_a_lost_body_battery_keeps_the_morning_value(client, day, clock):
     clock.forward(hours=4)
     day.down(methods=["get_user_summary"])
 
-    body = ok(client)
+    body = refreshed(client)
 
     assert (body["body_battery"], body["verdict"], body["stale"]) == (90, "hard", False)
 
@@ -638,7 +664,7 @@ def test_stale_answer_without_a_known_workout(client, day, clock):
     clock.forward(hours=4)
     day.down()
 
-    body = ok(client)
+    body = refreshed(client)
 
     assert (body["stale"], body["next_workout"], body["trained_today"]) == (True, None, None)
 
@@ -649,7 +675,7 @@ def test_workout_list_fails_next_to_a_stored_report(client, day, clock):
     clock.forward(minutes=30)
     day.down()
 
-    assert ok(client) == {**first, "stale": True}
+    assert refreshed(client) == {**first, "stale": True}
 
 
 def test_only_yesterdays_report_is_stored(client, day, clock):
@@ -695,14 +721,14 @@ def test_restart_while_garmin_is_down_serves_the_stored_report(client, day, cloc
     clock.forward(hours=4)
     day.down()
 
-    assert ok(TestClient(make_app(report_dir))) == {**first, "stale": True}
+    assert refreshed(TestClient(make_app(report_dir))) == {**first, "stale": True}
 
 
 def test_restart_does_not_ask_for_a_fresh_full_report_again(client, day, clock, report_dir):
     first = ok(client)
     clock.forward(hours=1)
 
-    assert ok(TestClient(make_app(report_dir))) == first
+    assert refreshed(TestClient(make_app(report_dir))) == first
     assert day.briefs() == 1
 
 
@@ -711,7 +737,7 @@ def test_incomplete_report_does_not_replace_a_full_one(client, day, clock, repor
     clock.forward(hours=4)
     day.sleep_min = None
 
-    body = ok(client)
+    body = refreshed(client)
 
     assert body == first  # Garmin did answer, so not stale
     assert stored(report_dir)[TODAY]["report"]["sleep"]["total_min"] == 430
@@ -772,7 +798,7 @@ def test_unwritable_directory_keeps_the_server_working(day, clock, tmp_path, cap
     clock.forward(hours=4)
     day.down()
 
-    assert ok(client) == {**first, "stale": True}  # from memory
+    assert refreshed(client) == {**first, "stale": True}  # from memory
     own = [r.getMessage() for r in caplog.records if r.name == "garmin_mcp.reports"]
     assert own
     assert all("430" not in text and "hard" not in text for text in own)
@@ -787,7 +813,7 @@ def test_failed_replace_keeps_the_old_file_and_no_leftovers(client, clock, repor
 
     monkeypatch.setattr(reports.os, "replace", fail)
     clock.forward(hours=4)
-    ok(client)
+    refreshed(client)
 
     assert stored(report_dir) == before
     assert [p.name for p in report_dir.iterdir()] == [reports.FILE_NAME]
@@ -833,7 +859,7 @@ def test_connector_brief_stores_todays_report(day, clock, report_dir, idle):
         assert (day.briefs(), day.lists()) == (1, 0)
 
         clock.forward(minutes=30)
-        assert ok(client)["next_workout"] == "B1"
+        assert refreshed(client)["next_workout"] == "B1"
         assert (day.briefs(), day.lists()) == (1, 1)
 
         # A later connector call refreshes the report and keeps the known workout.
@@ -967,7 +993,7 @@ def test_background_full_report_without_body_battery_every_30_minutes(service, d
 
 def test_background_failure_without_body_battery_is_retried_in_30_minutes(service, day, clock):
     day.battery = None
-    service.answer()
+    asyncio.run(service.answer())
     clock.forward(minutes=30)
     day.down()
 
@@ -975,7 +1001,7 @@ def test_background_failure_without_body_battery_is_retried_in_30_minutes(servic
 
 
 def test_background_waits_out_a_report_stored_by_someone_else(service, day, clock):
-    service.answer()
+    asyncio.run(service.answer())
     clock.forward(hours=1)
 
     assert run_loop(service, clock, 1) == [2 * HOUR]
@@ -1020,3 +1046,432 @@ def test_background_task_does_not_start_without_the_widget(monkeypatch):
 
     with TestClient(remote.build_app(MAIN)) as client:
         assert client.get("/health").status_code == 200
+
+
+# --- review round 1: the stored answer first, Garmin in the background ---------------------
+
+
+class Gate:
+    """Garmin that hangs: every answer of `method` waits until `open()`."""
+
+    def __init__(self, day, method="get_user_summary"):
+        self.entered, self._opened = threading.Event(), threading.Event()
+        respond = day.garmin.responses[method]
+
+        def hang(*args):
+            self.entered.set()
+            assert self._opened.wait(30)
+            return respond(*args) if callable(respond) else respond
+
+        day.garmin.responses[method] = hang
+
+    def open(self):
+        self._opened.set()
+
+
+@pytest.fixture
+def hang(day):
+    """Calling it makes Garmin hang; everything is let go when the test ends."""
+    gates = []
+
+    def start(*args):
+        gates.append(Gate(day, *args))
+        return gates[-1]
+
+    yield start
+    for gate in gates:
+        gate.open()
+
+
+def promptly(call):
+    """`call()`'s result, failing instead of blocking when it waits for Garmin."""
+    results = []
+    thread = threading.Thread(target=lambda: results.append(call()))
+    thread.start()
+    thread.join(3)
+    assert results, "the answer waits for Garmin"
+    return results[0]
+
+
+def test_stored_report_is_served_at_once_while_garmin_hangs(client, day, clock, hang):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.score = 75
+    gate = hang()
+
+    assert promptly(lambda: ok(client)) == first  # a running refresh is not a failure
+    assert gate.entered.wait(5)
+    assert promptly(lambda: ok(client)) == first
+
+    gate.open()
+    settle()
+    body = ok(client)
+    assert (body["readiness"]["score"], body["stale"]) == (75, False)
+    assert body["generated_at"] == clock.now.astimezone().isoformat(timespec="seconds")
+
+
+def test_one_refresh_at_a_time_shared_with_the_background_task(service, day, clock, hang):
+    asyncio.run(service.answer())
+    clock.forward(hours=4)
+    gate = hang()
+    before = day.garmin.count("get_user_summary")
+
+    async def scenario():
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(widget.keep_fresh, service)
+            for _ in range(20):
+                await service.answer()
+                await anyio.lowlevel.checkpoint()
+            tasks.cancel_scope.cancel()
+
+    asyncio.run(scenario())
+    assert gate.entered.wait(5)
+    assert day.garmin.count("get_user_summary") == before + 1
+    running = [t for t in threading.enumerate() if t.name == "garmin-widget-refresh"]
+    assert len(running) == 1
+
+
+@pytest.mark.parametrize("yesterday", [False, True])
+def test_nothing_stored_for_today_waits_only_until_the_deadline(
+    client, day, clock, hang, monkeypatch, yesterday
+):
+    if yesterday:
+        clock.now = datetime(2026, 1, 14, 22, 0)
+        ok(client)
+        clock.now = datetime(2026, 1, 15, 8, 0)
+    monkeypatch.setattr(widget, "ANSWER_SECONDS", 0.05, raising=False)
+    gate = hang()
+
+    response = promptly(lambda: get(client))
+
+    if yesterday:
+        body = response.json()
+        assert (body["stale"], body["verdict"], body["generated_at"]) == (True, None, None)
+        assert (body["previous"]["date"], body["next_workout"]) == (YESTERDAY, "B1")
+    else:
+        assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+
+    gate.open()
+    settle()
+    briefs = day.briefs()
+    body = ok(client)
+    assert (body["verdict"], body["stale"], day.briefs()) == ("hard", False, briefs)
+
+
+def test_the_deadline_is_below_the_scripts_timeout():
+    assert 5 <= widget.ANSWER_SECONDS < 15
+
+
+def test_waiting_requests_leave_the_mcp_thread_pool_alone(day, report_dir, hang):
+    gate = hang()
+    app = make_app(report_dir)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/widget",
+        "raw_path": b"/widget",
+        "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {WIDGET}".encode())],
+    }
+    statuses = []
+
+    async def request():
+        async def receive():
+            await anyio.sleep_forever()
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        await app(dict(scope), receive, send)
+
+    async def scenario():
+        async with anyio.create_task_group() as tasks:
+            for _ in range(50):
+                tasks.start_soon(request)
+            while not gate.entered.is_set():
+                await anyio.sleep(0.01)
+            borrowed = anyio.to_thread.current_default_thread_limiter().borrowed_tokens
+            gate.open()
+        return borrowed
+
+    assert asyncio.run(scenario()) == 0
+    assert statuses == [200] * 50
+    assert day.briefs() == 1
+
+
+def test_a_hung_call_does_not_hold_up_the_shutdown(day, report_dir, hang):
+    """The app stops, and no thread is left that the interpreter would wait for at exit."""
+    gate = hang()
+    before = set(threading.enumerate())
+    app = make_app(report_dir)
+
+    async def live():
+        async def receive():
+            if not started:
+                started.append(True)
+                return {"type": "lifespan.startup"}
+            while not gate.entered.is_set():
+                await anyio.sleep(0.01)
+            return {"type": "lifespan.shutdown"}
+
+        async def send(message):
+            sent.append(message["type"])
+
+        started, sent = [], []
+        await app({"type": "lifespan", "state": {}}, receive, send)
+        return sent
+
+    sent = promptly(lambda: asyncio.run(live()))
+    assert sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+    assert [t.name for t in threading.enumerate() if t not in before and not t.daemon] == []
+
+
+# --- review round 1: merging, back-off, unknown values --------------------------------------
+
+
+def test_a_new_score_is_taken_though_another_part_failed(client, day, clock):
+    day.score = None
+    assert ok(client)["verdict"] is None
+    clock.forward(minutes=31)
+    day.score = 80
+    day.down(methods=["get_hrv_data_range"])
+
+    body = refreshed(client)
+
+    assert (body["readiness"]["score"], body["hrv"]["last_night"]) == (80, 70)
+    assert (body["verdict"], body["reasons"], body["stale"]) == ("hard", [], False)
+
+
+@pytest.mark.parametrize(
+    ("method", "kept"),
+    [
+        ("get_sleep_data", {"sleep": {"total_min": 430, "score": 82}}),
+        ("get_hrv_data_range", {"hrv": {"last_night": 70, "low": 60, "high": 80}}),
+        (
+            "get_training_readiness_range",
+            {"readiness": {"score": 80, "level": "HIGH"}, "recovery_min": 0},
+        ),
+    ],
+)
+def test_a_failed_part_keeps_its_stored_values_as_a_whole(client, day, clock, method, kept):
+    ok(client)
+    clock.forward(hours=4)
+    day.score, day.level, day.recovery = 40, "LOW", 2000
+    day.sleep_min, day.hrv = 300, 50
+    day.down(methods=[method])
+    new = {
+        "readiness": {"score": 40, "level": "LOW"},
+        "recovery_min": 2000,
+        "sleep": {"total_min": 300, "score": 82},
+        "hrv": {"last_night": 50, "low": 60, "high": 80},
+    }
+
+    body = refreshed(client)
+
+    assert {field: body[field] for field in new} == {**new, **kept}
+    assert body["stale"] is False
+    assert body["verdict"] == ("moderate" if "readiness" in kept else "easy")
+
+
+def test_a_merge_never_makes_a_full_report_incomplete(client, day, clock):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.score, day.sleep_min = 75, None
+    day.down(methods=["get_hrv_data_range"])
+
+    body = refreshed(client)
+
+    assert {**body, "stale": False} == first
+
+
+def test_every_part_failed_is_a_failure(client, day, clock):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.down(methods=BRIEF_METHODS[1:])
+
+    assert refreshed(client) == {**first, "stale": True}
+
+
+@pytest.mark.parametrize(("error", "code"), FAILURES)
+def test_new_brief_without_the_list_keeps_the_stored_workout(client, day, clock, error, code):
+    ok(client)
+    clock.forward(hours=4)
+    day.score = 75
+    day.down(error, methods=["get_activities_by_date"])
+
+    body = refreshed(client)
+
+    assert (body["readiness"]["score"], body["stale"]) == (75, False)
+    assert body["last_workout"] == {"name": "A1", "date": "2026-01-13"}
+    assert body["next_workout"] == "B1"
+
+
+@pytest.mark.parametrize(
+    ("error", "code"), [(REJECTED, "login_required"), (RATE_LIMIT, "rate_limited")]
+)
+def test_back_off_covers_widget_requests(client, day, clock, error, code):
+    day.down(error)
+    assert get(client).json() == {"error": code}
+    day.up()
+    calls = len(day.garmin.calls)
+
+    clock.forward(minutes=59)
+    response = get(client)
+    settle()
+    assert (response.status_code, response.json()) == (503, {"error": code})
+    assert len(day.garmin.calls) == calls
+
+    clock.forward(minutes=1)
+    assert ok(client)["verdict"] == "hard"
+
+
+def test_back_off_serves_the_stored_report_without_garmin(client, day, clock):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.down(RATE_LIMIT)
+    refreshed(client)
+    calls = len(day.garmin.calls)
+
+    clock.forward(minutes=30)
+    assert refreshed(client) == {**first, "stale": True}
+    assert len(day.garmin.calls) == calls
+
+
+def test_back_off_after_a_widget_request_covers_the_background_task(service, day, clock):
+    day.down(RATE_LIMIT)
+    with pytest.raises(widget.Unavailable):
+        asyncio.run(service.answer())
+    calls = len(day.garmin.calls)
+
+    clock.forward(minutes=20)
+    assert run_loop(service, clock, 1) == [40 * MINUTE]
+    assert len(day.garmin.calls) == calls
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [(REJECTED, 200), (RATE_LIMIT, 503)], ids=["login", "rate-limit"]
+)
+def test_new_tokens_end_only_a_login_back_off(client, day, clock, token_dir, error, status):
+    day.down(error)
+    assert get(client).status_code == 503
+    day.up()
+    clock.forward(minutes=5)
+    assert get(client).status_code == 503
+
+    write_token_file(str(token_dir), '{"di_token": "newer"}')
+
+    assert get(client).status_code == status
+
+
+def test_new_tokens_end_a_back_off_for_missing_ones(garmin, token_dir, clock):
+    day = FakeDay(garmin)
+    client = TestClient(make_app())
+    assert get(client).json() == {"error": "login_required"}
+    assert get(client).json() == {"error": "login_required"}
+
+    write_token_file(str(token_dir), FRESH_TOKENS)
+
+    assert ok(client)["verdict"] == "hard"
+    assert day.briefs() == 1
+
+
+@pytest.mark.parametrize("error", [REJECTED, RATE_LIMIT], ids=["login", "rate-limit"])
+def test_connector_brief_ends_a_back_off(day, clock, report_dir, idle, error):
+    with TestClient(make_app(report_dir)) as client:
+        day.down(error)
+        assert get(client).status_code == 503
+        day.up()
+        clock.forward(minutes=5)
+        assert get(client).status_code == 503
+
+        connector_brief(client, {})
+
+        body = refreshed(client)
+        assert (body["stale"], body["next_workout"]) == (False, "B1")
+
+
+def test_connector_brief_out_of_the_cache_does_not_end_a_back_off(day, clock, report_dir, idle):
+    """It did not reach Garmin, so it says nothing about the rate limit."""
+    with TestClient(make_app(report_dir)) as client:
+        day.down(RATE_LIMIT, methods=["get_activities_by_date"])
+        ok(client)
+        day.up()
+        clock.forward(minutes=5)
+
+        connector_brief(client, {})
+
+        refreshed(client)
+        assert (day.briefs(), day.lists()) == (1, 1)
+
+
+@pytest.mark.parametrize("broken", ["get_daily_brief", "list_activities"])
+def test_unexpected_error_serves_the_stored_report(client, day, clock, monkeypatch, caplog, broken):
+    def fail(*args, **kwargs):
+        raise RuntimeError(RAW_ERROR)
+
+    first = ok(client)
+    clock.forward(minutes=30 if broken == "list_activities" else 240)
+    owner = widget.health if broken == "get_daily_brief" else widget.activities
+    monkeypatch.setattr(owner, broken, fail)
+
+    assert refreshed(client) == {**first, "stale": True}
+    own = [r for r in caplog.records if r.name == "garmin_mcp.widget"]
+    assert any("RuntimeError" in r.getMessage() for r in own)
+    assert all(RAW_ERROR not in r.getMessage() and not r.exc_info for r in own)
+
+
+def test_unexpected_error_without_a_report_is_503(client, monkeypatch):
+    def fail(*args):
+        raise RuntimeError(RAW_ERROR)
+
+    monkeypatch.setattr(widget.health, "get_daily_brief", fail)
+
+    response = get(client)
+
+    assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
+
+
+def test_background_outage_with_an_expired_full_report_is_retried_in_30_minutes(
+    service, day, clock
+):
+    assert run_loop(service, clock, 1) == [3 * HOUR]
+    day.down()
+
+    assert run_loop(service, clock, 2) == [30 * MINUTE] * 2
+
+
+def test_trained_today_is_unknown_without_todays_list(client, day, clock):
+    clock.now = datetime(2026, 1, 14, 22, 0)
+    ok(client)
+    clock.now = datetime(2026, 1, 15, 8, 0)
+    day.down(methods=["get_activities_by_date"])
+
+    body = ok(client)
+
+    assert (body["verdict"], body["next_workout"], body["trained_today"]) == ("hard", "B1", None)
+
+
+def test_no_workout_in_todays_list_is_known_after_a_restart(client, day, report_dir):
+    day.activities = []
+    ok(client)
+    day.down()
+
+    body = ok(TestClient(make_app(report_dir)))
+
+    assert (body["last_workout"], body["trained_today"]) == (None, False)
+
+
+@pytest.mark.parametrize(("trained_on", "expected"), [(TODAY, True), ("2026-01-13", None)])
+def test_a_file_without_the_list_time_is_still_read(day, report_dir, caplog, trained_on, expected):
+    """The shape written before the list time was added."""
+    old = json.loads(broken_record(readiness={"score": 77, "level": "HIGH"}))
+    old["records"][TODAY]["last_workout"] = {"name": "A1", "date": trained_on}
+    write_records(report_dir, json.dumps(old))
+    day.down()
+
+    body = refreshed(TestClient(make_app(report_dir)))
+
+    assert (body["readiness"]["score"], body["next_workout"]) == (77, "B1")
+    assert body["trained_today"] is expected
+    assert [r for r in caplog.records if r.name == "garmin_mcp.reports"] == []

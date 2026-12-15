@@ -29,6 +29,7 @@ const TRAINED = { words: "Тренування зроблено", tiny: "зро�
 // `tiny`: the user has to act, so even the circular widget must say it.
 const PROBLEMS = {
   setup: { title: "Потрібне налаштування", hint: "Запусти скрипт у Scriptable", note: "Немає налаштувань", tiny: "налашт.", symbol: "gearshape.fill" },
+  keychain: { title: "Keychain недоступний", hint: "Розблокуй iPhone, спробую ще", note: "Збій Keychain", symbol: "lock.fill", retrySoon: true },
   token: { title: "Перевір токен", hint: "Сервер його не прийняв", note: "Перевір токен", tiny: "токен", symbol: "key.fill" },
   address: { title: "Перевір адресу", hint: "На сервері немає /widget", note: "Перевір адресу", tiny: "адреса", symbol: "link" },
   login: { title: "Потрібен вхід у Garmin", hint: "Увійди знову на сервері", note: "Увійди в Garmin", tiny: "вхід", symbol: "person.crop.circle.badge.exclamationmark" },
@@ -265,12 +266,13 @@ function nextRefresh(view, now) {
 // Device: Keychain, saved response, network.
 // ---------------------------------------------------------------------------
 
+// { base, token }, or { problem }: nothing stored yet is not the same as a failed read.
 function readSettings() {
   try {
-    if (!Keychain.contains(KEY_BASE) || !Keychain.contains(KEY_TOKEN)) return null;
+    if (!Keychain.contains(KEY_BASE) || !Keychain.contains(KEY_TOKEN)) return { problem: "setup" };
     return { base: Keychain.get(KEY_BASE), token: Keychain.get(KEY_TOKEN) };
   } catch (error) {
-    return null;
+    return { problem: "keychain" };
   }
 }
 
@@ -321,7 +323,7 @@ async function fetchWidget(settings) {
 
 async function loadView() {
   const settings = readSettings();
-  const result = settings ? await fetchWidget(settings) : { problem: "setup" };
+  const result = settings.problem ? settings : await fetchWidget(settings);
   if (result.data) save(result.data);
   return buildView(result, readSaved(), new Date());
 }
@@ -577,7 +579,7 @@ async function askSettings(current) {
 }
 
 async function runInApp() {
-  if (!readSettings() && !(await askSettings(null))) return;
+  if (readSettings().problem === "setup" && !(await askSettings(null))) return;
   while (true) {
     const menu = new Alert();
     menu.title = "Віджет Garmin";
@@ -588,8 +590,10 @@ async function runInApp() {
     const choice = await menu.presentAlert();
     if (choice === 0) await buildWidget(await loadView(), "small", new Date()).presentSmall();
     else if (choice === 1) await buildWidget(await loadView(), "medium", new Date()).presentMedium();
-    else if (choice === 2) await askSettings(readSettings());
-    else return;
+    else if (choice === 2) {
+      const current = readSettings();
+      await askSettings(current.problem ? null : current);
+    } else return;
   }
 }
 
