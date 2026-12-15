@@ -173,10 +173,11 @@ def _file_stamp(path: Path) -> tuple[int, int] | None:
 
 def token_stamp() -> tuple[int, int] | None:
     """Changes when the saved token file does (e.g. the owner logged in again); None without a
-    usable file. Only looks at the file: no login, and no waiting for one in progress."""
+    usable file (missing, refused or unreadable). Only looks at the file: no login, and no
+    waiting for one in progress."""
     try:
         path = saved_token_file(token_dir())
-    except GarminAuthRequired:
+    except (GarminAuthRequired, OSError):
         return None
     return None if path is None else _file_stamp(path)
 

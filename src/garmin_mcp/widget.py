@@ -76,7 +76,7 @@ class BackOff(NamedTuple):
 
     code: str
     since: float
-    tokens: tuple[int, int] | None  # auth.token_stamp() of the rejected tokens
+    tokens: tuple[int, int] | None  # auth.token_stamp() right after the failure
 
 
 def _error_code(error: Exception) -> str:
@@ -182,9 +182,12 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
     """The report of a `get_daily_brief` result.
 
     A part Garmin failed for keeps, as a whole, its values in `kept`, the same day's stored
-    report. So does a missing body battery: the wake-up value does not change during the day,
-    and the brief does not say whether it is missing or Garmin failed.
+    report, and then also its `generated_at`: the report is only as new as its oldest part, so
+    it is not taken for a fresh one. A missing body battery keeps just its value: the wake-up
+    value does not change during the day, and the brief does not say whether it is missing or
+    Garmin failed.
     """
+    generated_at = _timestamp()
     readiness, sleep, hrv = brief["training_readiness"], brief["sleep"], brief["hrv"]
     values = {
         "readiness": {"score": readiness["score"], "level": readiness["level"]},
@@ -201,6 +204,7 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
         for part, fields in PART_FIELDS.items():
             if _is_failed(brief[part]):
                 values.update({field: kept[field] for field in fields})
+                generated_at = kept["generated_at"]
         if values["body_battery"] is None:
             values["body_battery"] = kept["body_battery"]
     verdict, reasons = judge(
@@ -214,7 +218,7 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
     )
     return {
         "date": brief["date"],
-        "generated_at": _timestamp(),
+        "generated_at": generated_at,
         "verdict": verdict,
         "reasons": reasons,
         **values,
@@ -293,23 +297,29 @@ class Widget:
     def __init__(self, cycle: Sequence[str], store: ReportStore) -> None:
         self._cycle = tuple(cycle)
         self._store = store
-        # Guards the three fields below; never held during a Garmin call.
+        # Guards the fields below; never held during a Garmin call.
         self._lock = threading.Lock()
         self._running: Future[None] | None = None
         self._last = Outcome(None, stale=False)
         self._back_off: BackOff | None = None
+        self._connector_briefs = 0  # how many times record_brief cleared the two above
 
     async def answer(self) -> dict[str, Any]:
         """The `GET /widget` payload; Unavailable when there is nothing to show.
 
         Today's stored report is served at once, and the refresh it may be due for is seen by
-        the next request. Only without one does the request wait, up to ANSWER_SECONDS.
+        the next request. Only without one, or with one that has no values yet, does the request
+        wait, up to ANSWER_SECONDS.
         """
         today = dates.today()
         record = self._store.get(today)
         if _brief_due(record) or _list_due(record):
-            refresh = self.start_refresh()
-            if record is None and refresh is not None:
+            try:
+                refresh = self.start_refresh()
+            except Exception as error:  # noqa: BLE001 - the stored report can still be served
+                logger.warning("Widget refresh did not start: %s", type(error).__name__)
+                refresh = None
+            if refresh is not None and (record is None or _is_empty(record["report"])):
                 await _finished(refresh, ANSWER_SECONDS)
                 record = self._store.get(today)
         return self._payload(today, record)
@@ -326,6 +336,7 @@ class Widget:
         if self._store_brief(brief) and not repeated:
             with self._lock:
                 self._last, self._back_off = Outcome(None, stale=False), None
+                self._connector_briefs += 1
 
     # --- refreshing ---
 
@@ -340,24 +351,33 @@ class Widget:
                 refresh: Future[None] = Future()
                 refresh.set_running_or_notify_cancel()
                 threading.Thread(
-                    target=self._run, args=(refresh,), name=REFRESH_THREAD, daemon=True
+                    target=self._run,
+                    args=(refresh, self._connector_briefs),
+                    name=REFRESH_THREAD,
+                    daemon=True,
                 ).start()
                 self._running = refresh
             return self._running
 
-    def _run(self, refresh: Future[None]) -> None:
-        tokens = auth.token_stamp()  # before the calls: a login made meanwhile counts as new
+    def _run(self, refresh: Future[None], connector_briefs: int) -> None:
+        """The refresh thread. `connector_briefs`: the counter when it started."""
+        outcome, back_off = Outcome(UNAVAILABLE, stale=True), None
         try:
             outcome = self.refresh()
+            if outcome.failure in (LOGIN_REQUIRED, RATE_LIMITED):
+                # The stamp is taken after the failure: on a 401 the library itself saves
+                # refreshed tokens before it raises, and that must not end the back-off. The
+                # cost: a login the owner made during this refresh is noticed an hour late.
+                back_off = BackOff(outcome.failure, _now(), auth.token_stamp())
         except Exception as error:  # noqa: BLE001 - the next refresh must be able to start
             outcome = Outcome(self._failed(error), stale=True)
-        with self._lock:
-            self._running = None
-            self._last = outcome
-            self._back_off = None
-            if outcome.failure in (LOGIN_REQUIRED, RATE_LIMITED):
-                self._back_off = BackOff(outcome.failure, _now(), tokens)
-        refresh.set_result(None)
+        finally:
+            with self._lock:
+                self._running = None
+                # A brief the connector got meanwhile is newer than this failure.
+                if outcome.failure is None or connector_briefs == self._connector_briefs:
+                    self._last, self._back_off = outcome, back_off
+            refresh.set_result(None)
 
     def _back_off_left(self) -> float:
         """Seconds until Garmin may be asked again. New tokens end the wait for a login."""

@@ -351,3 +351,20 @@ def test_call_maps_connection_errors_during_login_to_login_failed(token_dir, ori
 
     assert not isinstance(excinfo.value, auth.GarminNotFound | auth.GarminUnavailable)
     assert excinfo.value.__cause__ is original
+
+
+def test_token_stamp_of_an_unreadable_directory_is_none(token_dir):
+    write_tokens(token_dir)
+    stamp = auth.token_stamp()
+    token_dir.chmod(0)
+    try:
+        assert auth.token_stamp() is None
+    finally:
+        token_dir.chmod(0o700)
+    assert auth.token_stamp() == stamp is not None
+
+
+def test_token_stamp_of_a_file_that_vanishes_meanwhile_is_none(token_dir, monkeypatch):
+    monkeypatch.setattr(auth, "saved_token_file", lambda directory: directory / "gone.json")
+
+    assert auth.token_stamp() is None
