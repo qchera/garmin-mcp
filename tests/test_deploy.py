@@ -45,3 +45,26 @@ def test_service_logs_are_capped(name):
     assert re.search(r"^      options:\s*$", logging, re.MULTILINE), logging
     assert re.search(r"^        max-size: \"10m\"\s*$", logging, re.MULTILINE), logging
     assert re.search(r"^        max-file: \"3\"\s*$", logging, re.MULTILINE), logging
+
+
+@pytest.mark.parametrize(
+    ("variable", "target", "source"),
+    [
+        ("GARMINTOKENS", "/data/garminconnect", "/var/lib/garmin-mcp/garminconnect"),
+        ("GARMIN_REPORT_DIR", "/data/reports", "/var/lib/garmin-mcp/reports"),
+    ],
+)
+def test_writable_directories_are_separate_bind_mounts(variable, target, source):
+    """The container is read_only, so each directory the server writes to needs its own mount,
+    and Docker must not create it as root: the server (10001) could not write there (D11)."""
+    service = service_block(COMPOSE.read_text(), "garmin-mcp")
+
+    assert re.search(r"^    read_only: true$", service, re.MULTILINE)
+    assert re.search(rf"^      {variable}: {target}$", environment_block(service), re.MULTILINE), (
+        service
+    )
+    mount = (
+        f"      - type: bind\n        source: {source}\n        target: {target}\n"
+        "        bind:\n          create_host_path: false\n"
+    )
+    assert mount in service

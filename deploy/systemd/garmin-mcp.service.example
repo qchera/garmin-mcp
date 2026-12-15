@@ -5,6 +5,8 @@
 #   user garmin-mcp, home /opt/garmin-mcp (system user, no login shell)
 #   code        /opt/garmin-mcp/app             (git clone, `uv sync --frozen` done as garmin-mcp)
 #   Garmin tokens /opt/garmin-mcp/.garminconnect/garmin_tokens.json (dir 700, file 600)
+#   widget reports /opt/garmin-mcp/reports      (dir 700, owned by garmin-mcp; only with the iPhone
+#               widget, D11: GARMIN_REPORT_DIR in the env file points here)
 #   secrets     /etc/garmin-mcp/env             (root:root, 600; read by systemd before it drops to the user)
 # No secrets in this file.
 
@@ -37,8 +39,10 @@ RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 UMask=0077
-# The only writable path: the library rewrites the token file on every token refresh.
+# The only writable paths: the library rewrites the token file on every token refresh; the
+# widget's reports ("-": the unit also starts when that directory does not exist).
 ReadWritePaths=/opt/garmin-mcp/.garminconnect
+ReadWritePaths=-/opt/garmin-mcp/reports
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,1022 @@
+"""`GET /widget`, the stored reports and the background refresh (D11), with Garmin faked.
+
+Written before the implementation: the expected results come from the two tables in
+docs/journal/feat-ios-widget.md. Every number and workout name here is synthetic.
+"""
+
+import asyncio
+import json
+import logging
+import stat
+import threading
+import time
+from datetime import datetime, timedelta
+
+import anyio
+import pytest
+from conftest import FRESH_TOKENS, call_tool, write_token_file
+from garminconnect import (
+    GarminConnectAuthenticationError,
+    GarminConnectConnectionError,
+    GarminConnectTooManyRequestsError,
+)
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from garmin_mcp import cache, dates, remote, reports, server, widget
+
+MAIN = "main-synthetic-0123456789-abcdefghijklmnop"
+WIDGET = "widget-synthetic-0123456789-abcdefghijklmn"
+CYCLE = ("A1", "B1", "A2", "B2")
+TODAY = "2026-01-15"
+YESTERDAY = "2026-01-14"
+RAW_ERROR = "raw garmin text"
+MINUTE, HOUR = 60, 3600
+
+RATE_LIMIT = GarminConnectTooManyRequestsError(RAW_ERROR)
+OUTAGE = GarminConnectConnectionError(RAW_ERROR)
+REJECTED = GarminConnectAuthenticationError(RAW_ERROR)
+FAILURES = [
+    pytest.param(REJECTED, "login_required", id="login"),
+    pytest.param(RATE_LIMIT, "rate_limited", id="rate-limit"),
+    pytest.param(OUTAGE, "unavailable", id="unavailable"),
+]
+BRIEF_METHODS = (
+    "get_user_summary",
+    "get_sleep_data",
+    "get_hrv_data_range",
+    "get_training_readiness_range",
+)
+
+
+class Clock:
+    """One patched local time behind `dates.today`, the D7 cache and the widget."""
+
+    def __init__(self, monkeypatch):
+        self.now = datetime(2026, 1, 15, 9, 30)
+        monkeypatch.setattr(dates, "today", lambda: self.now.date())
+        monkeypatch.setattr(cache, "_now", lambda: self.now.timestamp())
+        monkeypatch.setattr(widget, "_now", lambda: self.now.timestamp())
+
+    def forward(self, **delta):
+        self.now += timedelta(**delta)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    return Clock(monkeypatch)
+
+
+def activity(name, day, type_key="strength_training", time="18:30:00"):
+    return {
+        "activityId": 1,
+        "activityName": name,
+        "activityType": {"typeKey": type_key},
+        "startTimeLocal": f"{day} {time}",
+    }
+
+
+class FakeDay:
+    """Garmin's answers for any day, changed by tests through the attributes."""
+
+    def __init__(self, recorder):
+        self.garmin = recorder
+        self.score, self.level, self.recovery = 80, "HIGH", 0
+        self.sleep_min, self.hrv, self.battery = 430, 70, 90
+        self.activities = [activity("A1", "2026-01-13")]
+        self.up()
+
+    def up(self):
+        self.garmin.responses.update(
+            get_user_summary=lambda day: {"totalSteps": 1, "bodyBatteryAtWakeTime": self.battery},
+            get_sleep_data=lambda day: (
+                {
+                    "dailySleepDTO": {
+                        "sleepTimeSeconds": self.sleep_min * 60,
+                        "sleepScores": {"overall": {"value": 82}},
+                    }
+                }
+                if self.sleep_min is not None
+                else None
+            ),
+            get_hrv_data_range=lambda first, last: {
+                "hrvSummaries": [
+                    {
+                        "calendarDate": first,
+                        "lastNightAvg": self.hrv,
+                        "baseline": {"balancedLow": 60, "balancedUpper": 80},
+                    }
+                ]
+                if self.hrv is not None
+                else []
+            },
+            get_training_readiness_range=lambda first, last: (
+                [
+                    {
+                        "calendarDate": first,
+                        "score": self.score,
+                        "level": self.level,
+                        "recoveryTime": self.recovery,
+                    }
+                ]
+                if self.score is not None
+                else []
+            ),
+            get_activities_by_date=lambda *args: self.activities,
+        )
+
+    def down(self, error=OUTAGE, methods=(*BRIEF_METHODS, "get_activities_by_date")):
+        self.garmin.responses.update(dict.fromkeys(methods, error))
+
+    def briefs(self):
+        return self.garmin.count("get_training_readiness_range")
+
+    def lists(self):
+        return self.garmin.count("get_activities_by_date")
+
+
+@pytest.fixture
+def day(garmin, token_dir, clock):
+    write_token_file(str(token_dir), FRESH_TOKENS)
+    return FakeDay(garmin)
+
+
+@pytest.fixture
+def report_dir(tmp_path):
+    return tmp_path / "reports"
+
+
+def make_app(report_dir=None, cycle=CYCLE):
+    return remote.build_app(MAIN, remote.WidgetConfig(WIDGET, cycle, report_dir))
+
+
+def bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def get(client, path="/widget", token=WIDGET):
+    return client.get(path, headers=bearer(token), follow_redirects=False)
+
+
+@pytest.fixture
+def client(day, report_dir):
+    """No `with`: the lifespan, hence the background task, does not run."""
+    return TestClient(make_app(report_dir))
+
+
+def ok(client):
+    response = get(client)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def stored(report_dir):
+    return json.loads((report_dir / reports.FILE_NAME).read_text())["records"]
+
+
+# --- contract ------------------------------------------------------------------------------
+
+
+def test_payload_matches_the_contract(client, clock):
+    response = get(client)
+
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "date": TODAY,
+        "generated_at": clock.now.astimezone().isoformat(timespec="seconds"),
+        "stale": False,
+        "verdict": "hard",
+        "reasons": [],
+        "readiness": {"score": 80, "level": "HIGH"},
+        "recovery_min": 0,
+        "sleep": {"total_min": 430, "score": 82},
+        "hrv": {"last_night": 70, "low": 60, "high": 80},
+        "body_battery": 90,
+        "next_workout": "B1",
+        "last_workout": {"name": "A1", "date": "2026-01-13"},
+        "trained_today": False,
+        "previous": None,
+    }
+
+
+def test_activities_are_asked_once_for_30_days_without_the_type_list(client, day):
+    ok(client)
+
+    calls = [c for c in day.garmin.calls if c[0] == "get_activities_by_date"]
+    assert calls == [("get_activities_by_date", ("2025-12-16", TODAY), {})]
+    assert day.garmin.count("get_activity_types") == 0
+
+
+# --- auth ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, bearer("x" * 43), bearer(MAIN), {"Authorization": f"Basic {WIDGET}"}],
+    ids=["missing", "wrong", "main-token", "basic"],
+)
+def test_widget_without_its_own_token_is_401(client, day, headers):
+    response = client.get("/widget", headers=headers)
+
+    assert response.status_code == 401
+    assert response.json() == {"error": "unauthorized"}
+    assert day.garmin.calls == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mcp",
+        "/",
+        "/widget/",
+        "//widget",
+        "/widget/../mcp",
+        "/widget%2F..%2Fmcp",
+        "/widget%2f",
+        "/widgets",
+        "/Widget",
+        "/mcp?path=/widget",
+        "/widget;/mcp",
+    ],
+)
+def test_widget_token_opens_nothing_else(client, path):
+    assert get(client, path).status_code == 401
+    assert client.post(path, headers=bearer(WIDGET), json={}).status_code == 401
+
+
+def test_widget_route_only_reads(client):
+    assert client.post("/widget", headers=bearer(WIDGET)).status_code == 405
+
+
+@pytest.mark.parametrize("token", [WIDGET, MAIN])
+def test_websocket_on_the_widget_path_is_refused(client, token):
+    with (
+        pytest.raises(WebSocketDisconnect) as caught,
+        client.websocket_connect("/widget", headers=bearer(token)),
+    ):
+        pass
+    assert caught.value.code == 1008
+
+
+def test_health_stays_open_and_main_token_still_passes(client):
+    assert client.get("/health").status_code == 200
+    assert get(client, "/unknown", MAIN).status_code == 404
+
+
+def test_without_a_widget_token_the_route_is_off():
+    client = TestClient(remote.build_app(MAIN))
+
+    assert get(client, token=MAIN).status_code == 404
+    assert client.get("/widget").status_code == 401
+    assert get(client).status_code == 401
+    assert client.get("/health").status_code == 200
+
+
+# --- startup -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("token", "cycle", "named"),
+    [
+        ("w" * 31, "A1,B1", "GARMIN_WIDGET_TOKEN"),
+        (MAIN, "A1,B1", "GARMIN_WIDGET_TOKEN"),
+        (WIDGET, None, "GARMIN_WIDGET_CYCLE"),
+        (WIDGET, " , ,", "GARMIN_WIDGET_CYCLE"),
+        (WIDGET, "Secret Plan,B1,secret plan ", "GARMIN_WIDGET_CYCLE"),
+    ],
+    ids=["short", "same-as-main", "no-cycle", "blank-cycle", "repeated-name"],
+)
+def test_bad_widget_config_refuses_to_start(monkeypatch, capsys, token, cycle, named):
+    monkeypatch.setattr(remote, "_serve", lambda *args: pytest.fail("must not start"))
+    monkeypatch.setenv(remote.TOKEN_ENV, MAIN)
+    monkeypatch.setenv("GARMIN_WIDGET_TOKEN", token)
+    if cycle is not None:
+        monkeypatch.setenv("GARMIN_WIDGET_CYCLE", cycle)
+
+    with pytest.raises(SystemExit) as caught:
+        remote.run()
+
+    assert caught.value.code == 2
+    err = capsys.readouterr().err
+    assert named in err
+    assert token not in err
+    assert "secret plan" not in err.lower()
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_no_widget_token_means_no_widget(monkeypatch, value):
+    monkeypatch.setenv("GARMIN_WIDGET_CYCLE", "A1")
+    if value is not None:
+        monkeypatch.setenv("GARMIN_WIDGET_TOKEN", value)
+
+    assert remote.load_widget(MAIN) is None
+
+
+def test_widget_config_from_env(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("GARMIN_WIDGET_TOKEN", WIDGET)
+    monkeypatch.setenv("GARMIN_WIDGET_CYCLE", " A1, B1 ,,A2,B2")
+    monkeypatch.setenv("GARMIN_REPORT_DIR", str(tmp_path))
+
+    config = remote.load_widget(MAIN)
+
+    assert (config.token, config.cycle, config.report_dir) == (WIDGET, CYCLE, tmp_path)
+    assert WIDGET not in repr(config)
+    assert caplog.records == []
+
+
+def test_without_a_report_dir_one_warning_and_memory_only(monkeypatch, caplog, day, clock):
+    monkeypatch.setenv("GARMIN_WIDGET_TOKEN", WIDGET)
+    monkeypatch.setenv("GARMIN_WIDGET_CYCLE", "A1,B1")
+
+    client = TestClient(remote.build_app(MAIN, remote.load_widget(MAIN)))
+    ok(client)
+    clock.forward(hours=4)
+    day.down()
+
+    assert ok(client)["stale"] is True
+    warnings = [r for r in caplog.records if "GARMIN_REPORT_DIR" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+# --- the day's rule ------------------------------------------------------------------------
+
+GOOD = {
+    "score": 70,
+    "level": "MODERATE",
+    "recovery_min": 1440,
+    "sleep_min": 360,
+    "hrv": 60,
+    "hrv_low": 60,
+    "body_battery": 60,
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "verdict", "reasons"),
+    [
+        ({}, "hard", []),
+        ({"score": 69}, "moderate", ["readiness"]),
+        ({"sleep_min": 359}, "moderate", ["sleep"]),
+        ({"body_battery": 59}, "moderate", ["body_battery"]),
+        ({"hrv": 59}, "moderate", ["hrv"]),
+        ({"recovery_min": 1441}, "easy", ["recovery"]),
+        ({"score": 40, "level": "LOW"}, "easy", ["readiness"]),
+        ({"score": 10, "level": "POOR"}, "easy", ["readiness"]),
+        ({"level": "LOW"}, "easy", ["readiness"]),
+        (
+            {"hrv": 59, "body_battery": 59, "sleep_min": 359},
+            "easy",
+            ["hrv", "body_battery", "sleep"],
+        ),
+        ({"hrv": 59, "body_battery": 59}, "moderate", ["hrv", "body_battery"]),
+        (
+            {"hrv": None, "body_battery": 59, "sleep_min": 359},
+            "moderate",
+            ["hrv", "body_battery", "sleep"],
+        ),
+        ({"hrv_low": None}, "moderate", ["hrv"]),
+        ({"body_battery": None}, "moderate", ["body_battery"]),
+        ({"sleep_min": None}, "moderate", ["sleep"]),
+        ({"recovery_min": None}, "hard", []),
+        (
+            {
+                "score": 10,
+                "level": "POOR",
+                "recovery_min": 2000,
+                "sleep_min": 1,
+                "hrv": 1,
+                "body_battery": 1,
+            },
+            "easy",
+            ["readiness", "hrv", "body_battery", "sleep", "recovery"],
+        ),
+        ({"score": None, "level": None, "recovery_min": 2000}, None, []),
+    ],
+)
+def test_verdict_rule(change, verdict, reasons):
+    assert widget.judge(**{**GOOD, **change}) == (verdict, reasons)
+
+
+# --- next workout --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("last", "following"), [("A1", "B1"), ("B1", "A2"), ("A2", "B2"), ("B2", "A1")]
+)
+def test_next_workout_follows_the_cycle(client, day, last, following):
+    day.activities = [activity(last, "2026-01-13"), activity("A1", "2026-01-10")]
+
+    body = ok(client)
+
+    assert (body["next_workout"], body["last_workout"]["name"]) == (following, last)
+
+
+def test_other_names_and_types_are_ignored_and_the_newest_wins(client, day):
+    day.activities = [
+        activity("B2", "2026-01-15", type_key="running"),
+        activity("Stretching", "2026-01-15"),
+        activity(None, "2026-01-15"),
+        activity("A1", "2026-01-12"),
+        activity("  b1 ", "2026-01-14"),
+    ]
+
+    body = ok(client)
+
+    assert body["last_workout"] == {"name": "B1", "date": "2026-01-14"}
+    assert body["next_workout"] == "A2"
+    assert body["trained_today"] is False
+
+
+def test_trained_today(client, day):
+    day.activities = [activity("A2", TODAY, time="08:00:00")]
+
+    assert ok(client)["trained_today"] is True
+
+
+def test_no_cycle_workout_gives_nulls(client, day):
+    day.activities = [activity("Stretching", "2026-01-13")]
+
+    body = ok(client)
+
+    assert (body["next_workout"], body["last_workout"]) == (None, None)
+    assert body["trained_today"] is False
+
+
+# --- freshness -----------------------------------------------------------------------------
+
+
+def test_full_report_is_reused_for_3_hours_and_workouts_for_10_minutes(client, day, clock):
+    first = ok(client)
+    clock.forward(minutes=9)
+    ok(client)
+    assert (day.briefs(), day.lists()) == (1, 1)
+
+    clock.forward(minutes=2)
+    day.activities = [activity("B1", TODAY, time="09:35:00")]
+    body = ok(client)
+    assert (day.briefs(), day.lists()) == (1, 2)
+    assert (body["next_workout"], body["trained_today"]) == ("A2", True)
+    assert body["generated_at"] == first["generated_at"]
+
+    clock.forward(hours=2, minutes=48)
+    ok(client)
+    assert day.briefs() == 1
+    clock.forward(minutes=1)
+    body = ok(client)
+    assert day.briefs() == 2
+    assert body["generated_at"] != first["generated_at"]
+
+
+def test_full_report_without_body_battery_is_reused_for_30_minutes(client, day, clock):
+    """Garmin may have failed only for today's summary: the brief does not say so."""
+    day.down(methods=["get_user_summary"])
+    assert ok(client)["reasons"] == ["body_battery"]
+    day.up()
+
+    clock.forward(minutes=29)
+    assert ok(client)["body_battery"] is None
+    assert day.briefs() == 1
+
+    clock.forward(minutes=1)
+    body = ok(client)
+    assert day.briefs() == 2
+    assert (body["body_battery"], body["verdict"]) == (90, "hard")
+
+
+def test_incomplete_report_does_not_replace_a_full_one_without_body_battery(client, day, clock):
+    day.battery = None
+    first = ok(client)
+    clock.forward(minutes=31)
+    day.sleep_min = None
+
+    assert ok(client) == first
+
+
+@pytest.mark.parametrize("missing", ["score", "sleep_min", "hrv"])
+def test_incomplete_report_lives_only_in_the_d7_cache(client, day, clock, missing):
+    setattr(day, missing, None)
+    first = ok(client)
+    summaries = day.garmin.count("get_user_summary")
+
+    clock.forward(minutes=9)
+    again = ok(client)
+    assert day.garmin.count("get_user_summary") == summaries
+    assert again["generated_at"] == first["generated_at"]
+
+    clock.forward(minutes=2)
+    setattr(day, missing, 70)
+    assert ok(client)["verdict"] is not None
+    assert day.garmin.count("get_user_summary") > summaries
+
+
+def test_no_readiness_score_means_waiting(client, day):
+    day.score = None
+
+    body = ok(client)
+
+    assert (body["verdict"], body["reasons"]) == (None, [])
+    assert body["readiness"] == {"score": None, "level": None}
+    assert body["sleep"]["total_min"] == 430
+
+
+def test_a_new_day_does_not_reuse_yesterdays_report(client, day, clock):
+    clock.now = datetime(2026, 1, 14, 23, 30)
+    ok(client)
+    clock.now = datetime(2026, 1, 15, 0, 30)
+    day.score = 50
+
+    body = ok(client)
+
+    assert day.briefs() == 2
+    assert (body["date"], body["readiness"]["score"]) == (TODAY, 50)
+    assert body["previous"] == {
+        "date": YESTERDAY,
+        "verdict": "hard",
+        "readiness": {"score": 80, "level": "HIGH"},
+        "sleep": {"total_min": 430, "score": 82},
+        "hrv": {"last_night": 70, "low": 60, "high": 80},
+        "body_battery": 90,
+    }
+
+
+def test_concurrent_requests_ask_garmin_once(day, clock):
+    service = widget.Widget(CYCLE, reports.ReportStore(None))
+    respond = day.garmin.responses["get_training_readiness_range"]
+
+    def slow(*args):
+        time.sleep(0.05)  # long enough for every thread to arrive while the first one fetches
+        return respond(*args)
+
+    day.garmin.responses["get_training_readiness_range"] = slow
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(service.answer())) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(answers) == 8
+    assert (day.briefs(), day.lists()) == (1, 1)
+
+
+# --- Garmin fails --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("error", "code"), FAILURES)
+def test_failure_with_a_report_of_today_is_stale(client, day, clock, error, code):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.down(error)
+
+    assert ok(client) == {**first, "stale": True}
+
+
+@pytest.mark.parametrize(("error", "code"), FAILURES)
+def test_failure_without_any_report_is_503(client, day, caplog, error, code):
+    caplog.set_level(logging.DEBUG, logger="garmin_mcp.widget")
+    day.down(error)
+
+    response = get(client)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": code}
+    assert response.headers["cache-control"] == "no-store"
+    own = [r.getMessage() for r in caplog.records if r.name == "garmin_mcp.widget"]
+    assert all(RAW_ERROR not in text and WIDGET not in text for text in own)
+
+
+def test_missing_garmin_tokens_is_login_required(garmin, token_dir, clock):
+    response = get(TestClient(make_app()))
+
+    assert (response.status_code, response.json()) == (503, {"error": "login_required"})
+
+
+@pytest.mark.parametrize("method", BRIEF_METHODS[1:])
+def test_an_unavailable_part_does_not_replace_todays_report(client, day, clock, method):
+    """get_daily_brief marks such a part `unavailable` instead of raising."""
+    first = ok(client)
+    clock.forward(hours=4)
+    day.down(methods=[method])
+
+    assert ok(client) == {**first, "stale": True}
+
+
+def test_a_lost_body_battery_keeps_the_morning_value(client, day, clock):
+    ok(client)
+    clock.forward(hours=4)
+    day.down(methods=["get_user_summary"])
+
+    body = ok(client)
+
+    assert (body["body_battery"], body["verdict"], body["stale"]) == (90, "hard", False)
+
+
+def test_one_unavailable_part_still_gives_the_rest(client, day):
+    day.down(methods=["get_sleep_data"])
+
+    body = ok(client)
+
+    assert body["sleep"] == {"total_min": None, "score": None}
+    assert (body["verdict"], body["reasons"], body["stale"]) == ("moderate", ["sleep"], False)
+
+
+@pytest.mark.parametrize(("error", "code"), FAILURES)
+def test_only_the_workout_list_fails(client, day, error, code):
+    day.down(error, methods=["get_activities_by_date"])
+
+    body = ok(client)
+
+    assert (body["verdict"], body["stale"]) == ("hard", False)
+    assert (body["next_workout"], body["last_workout"]) == (None, None)
+    assert body["trained_today"] is None
+    assert ok(client) == body  # the same once the report comes from the store
+
+
+def test_stale_answer_without_a_known_workout(client, day, clock):
+    day.down(methods=["get_activities_by_date"])
+    ok(client)
+    clock.forward(hours=4)
+    day.down()
+
+    body = ok(client)
+
+    assert (body["stale"], body["next_workout"], body["trained_today"]) == (True, None, None)
+
+
+def test_workout_list_fails_next_to_a_stored_report(client, day, clock):
+    """No brief was asked for, so Garmin as a whole did not answer: the stored answer, stale."""
+    first = ok(client)
+    clock.forward(minutes=30)
+    day.down()
+
+    assert ok(client) == {**first, "stale": True}
+
+
+def test_only_yesterdays_report_is_stored(client, day, clock):
+    clock.now = datetime(2026, 1, 14, 22, 0)
+    ok(client)
+    clock.now = datetime(2026, 1, 15, 8, 0)
+    day.down()
+
+    body = ok(client)
+
+    assert (body["date"], body["stale"], body["verdict"]) == (TODAY, True, None)
+    assert body["generated_at"] is None
+    assert body["reasons"] == []
+    assert body["readiness"] == {"score": None, "level": None}
+    assert body["previous"]["date"] == YESTERDAY
+    assert body["next_workout"] == "B1"
+
+
+# --- stored reports ------------------------------------------------------------------------
+
+
+def test_file_keeps_only_today_and_yesterday(client, clock, report_dir):
+    for number in (13, 14, 15):
+        clock.now = datetime(2026, 1, number, 9, 0)
+        ok(client)
+
+    assert sorted(stored(report_dir)) == [YESTERDAY, TODAY]
+    assert stat.S_IMODE((report_dir / reports.FILE_NAME).stat().st_mode) == 0o600
+    assert [p.name for p in report_dir.iterdir()] == [reports.FILE_NAME]
+
+
+def test_old_records_are_not_served(client, day, clock, report_dir):
+    ok(client)
+    clock.forward(days=2)
+    day.down()
+
+    assert get(client).status_code == 503
+    assert get(TestClient(make_app(report_dir))).status_code == 503
+
+
+def test_restart_while_garmin_is_down_serves_the_stored_report(client, day, clock, report_dir):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.down()
+
+    assert ok(TestClient(make_app(report_dir))) == {**first, "stale": True}
+
+
+def test_restart_does_not_ask_for_a_fresh_full_report_again(client, day, clock, report_dir):
+    first = ok(client)
+    clock.forward(hours=1)
+
+    assert ok(TestClient(make_app(report_dir))) == first
+    assert day.briefs() == 1
+
+
+def test_incomplete_report_does_not_replace_a_full_one(client, day, clock, report_dir):
+    first = ok(client)
+    clock.forward(hours=4)
+    day.sleep_min = None
+
+    body = ok(client)
+
+    assert body == first  # Garmin did answer, so not stale
+    assert stored(report_dir)[TODAY]["report"]["sleep"]["total_min"] == 430
+
+
+def write_records(report_dir, text):
+    report_dir.mkdir(exist_ok=True)
+    (report_dir / reports.FILE_NAME).write_text(text)
+
+
+def broken_record(**changes):
+    report = {
+        "date": TODAY,
+        "generated_at": "2026-01-15T09:00:00+02:00",
+        "verdict": "hard",
+        "reasons": [],
+        "readiness": {"score": 4242, "level": "HIGH"},
+        "recovery_min": 0,
+        "sleep": {"total_min": 430, "score": 82},
+        "hrv": {"last_night": 70, "low": 60, "high": 80},
+        "body_battery": 90,
+        **changes,
+    }
+    return json.dumps({"records": {TODAY: {"report": report, "last_workout": None}}})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{4242",
+        "[]",
+        '{"records": [4242]}',
+        '{"records": {"2026-01-15": null}}',
+        broken_record(sleep=4242),
+        broken_record(generated_at="4242"),
+        broken_record(generated_at="2026-01-15T09:00:00"),
+        broken_record(body_battery="4242"),
+    ],
+)
+def test_damaged_file_is_ignored_and_replaced(day, report_dir, caplog, text):
+    write_records(report_dir, text)
+
+    client = TestClient(make_app(report_dir))
+
+    assert ok(client)["readiness"]["score"] == 80
+    assert stored(report_dir)[TODAY]["report"]["readiness"]["score"] == 80
+    own = [r.getMessage() for r in caplog.records if r.name == "garmin_mcp.reports"]
+    assert own
+    assert all("4242" not in message for message in own)
+
+
+def test_unwritable_directory_keeps_the_server_working(day, clock, tmp_path, caplog):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file, not a directory")
+    client = TestClient(make_app(blocked))
+
+    first = ok(client)
+    clock.forward(hours=4)
+    day.down()
+
+    assert ok(client) == {**first, "stale": True}  # from memory
+    own = [r.getMessage() for r in caplog.records if r.name == "garmin_mcp.reports"]
+    assert own
+    assert all("430" not in text and "hard" not in text for text in own)
+
+
+def test_failed_replace_keeps_the_old_file_and_no_leftovers(client, clock, report_dir, monkeypatch):
+    ok(client)
+    before = stored(report_dir)
+
+    def fail(*args):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(reports.os, "replace", fail)
+    clock.forward(hours=4)
+    ok(client)
+
+    assert stored(report_dir) == before
+    assert [p.name for p in report_dir.iterdir()] == [reports.FILE_NAME]
+
+
+# --- get_daily_brief through the connector -------------------------------------------------
+
+
+def connector_brief(client, arguments):
+    message = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_daily_brief", "arguments": arguments},
+    }
+    headers = {
+        **bearer(MAIN),
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    response = client.post("/mcp", json=message, headers=headers)
+    assert response.status_code == 200
+    return response.json()["result"]
+
+
+@pytest.fixture
+def idle(monkeypatch):
+    """The app's lifespan without a background refresh."""
+
+    async def nothing(service):
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(widget, "keep_fresh", nothing)
+
+
+def test_connector_brief_stores_todays_report(day, clock, report_dir, idle):
+    with TestClient(make_app(report_dir)) as client:
+        result = connector_brief(client, {})
+
+        assert result["isError"] is False
+        assert result["structuredContent"] == call_tool("get_daily_brief", {}).structured_content
+        assert stored(report_dir)[TODAY]["report"]["verdict"] == "hard"
+        assert (day.briefs(), day.lists()) == (1, 0)
+
+        clock.forward(minutes=30)
+        assert ok(client)["next_workout"] == "B1"
+        assert (day.briefs(), day.lists()) == (1, 1)
+
+        # A later connector call refreshes the report and keeps the known workout.
+        clock.forward(minutes=30)
+        day.score = 75
+        connector_brief(client, {"date": TODAY})
+    assert stored(report_dir)[TODAY]["report"]["readiness"]["score"] == 75
+    assert stored(report_dir)[TODAY]["last_workout"]["name"] == "A1"
+
+
+@pytest.mark.parametrize("asked", ["2026-01-05", YESTERDAY])
+def test_connector_brief_for_another_day_stores_nothing(day, report_dir, idle, asked):
+    with TestClient(make_app(report_dir)) as client:
+        assert connector_brief(client, {"date": asked})["isError"] is False
+
+    assert not report_dir.exists()
+
+
+def test_a_storing_failure_does_not_reach_the_tool(day, report_dir, idle, monkeypatch, caplog):
+    def fail(*args):
+        raise RuntimeError("score 80")
+
+    monkeypatch.setattr(reports.ReportStore, "update", fail)
+    with TestClient(make_app(report_dir)) as client:
+        result = connector_brief(client, {})
+
+    assert result["isError"] is False
+    assert result["structuredContent"]["training_readiness"]["score"] == 80
+    own = [r.getMessage() for r in caplog.records if r.name == "garmin_mcp.server"]
+    assert any("RuntimeError" in text for text in own)
+    assert all("score 80" not in text for text in own)
+
+
+def test_mcp_tools_are_unchanged_by_the_widget():
+    def listed(mcp_server):
+        return {t.name: t.model_dump() for t in asyncio.run(mcp_server.list_tools())}
+
+    plain = listed(server.build_server(remote=True))
+    hooked = listed(server.build_server(remote=True, on_daily_brief=lambda brief: None))
+
+    assert len(plain) == 10
+    assert hooked == plain
+    assert len(listed(server.mcp)) == 11
+
+
+def test_stdio_stores_nothing(day, report_dir, monkeypatch):
+    monkeypatch.setenv("GARMIN_WIDGET_TOKEN", WIDGET)
+    monkeypatch.setenv("GARMIN_WIDGET_CYCLE", "A1")
+    monkeypatch.setenv("GARMIN_REPORT_DIR", str(report_dir))
+    monkeypatch.setattr(widget, "keep_fresh", lambda *a: pytest.fail("no background task"))
+    monkeypatch.setattr(server.mcp, "run", lambda transport: None)
+
+    server.main([])
+    call_tool("get_daily_brief", {})
+
+    assert not report_dir.exists()
+
+
+# --- background refresh --------------------------------------------------------------------
+
+
+class Stop(Exception):
+    pass
+
+
+def run_loop(service, clock, steps):
+    """`keep_fresh` with a sleep that moves the clock; returns the first `steps` delays."""
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        clock.forward(seconds=seconds)
+        if len(delays) == steps:
+            raise Stop
+
+    with pytest.raises(Stop):
+        asyncio.run(widget.keep_fresh(service, sleep))
+    return delays
+
+
+@pytest.fixture
+def service(day, report_dir):
+    return widget.Widget(CYCLE, reports.ReportStore(report_dir))
+
+
+def test_background_full_report_every_3_hours(service, day, clock, report_dir):
+    assert run_loop(service, clock, 3) == [3 * HOUR] * 3
+    assert day.briefs() == 3
+    assert stored(report_dir)[TODAY]["last_workout"] == {"name": "A1", "date": "2026-01-13"}
+
+
+def test_background_incomplete_report_every_30_minutes(service, day, clock):
+    day.score = None
+
+    assert run_loop(service, clock, 3) == [30 * MINUTE] * 3
+
+
+@pytest.mark.parametrize(
+    ("error", "delay"),
+    [(REJECTED, HOUR), (RATE_LIMIT, HOUR), (OUTAGE, 30 * MINUTE)],
+    ids=["login", "rate-limit", "unavailable"],
+)
+def test_background_failure_backs_off_and_goes_on(service, day, clock, error, delay):
+    day.down(error)
+    assert run_loop(service, clock, 2) == [delay] * 2
+
+    day.up()
+    assert run_loop(service, clock, 1) == [3 * HOUR]
+
+
+def test_background_sleeps_at_night(service, day, clock):
+    clock.now = datetime(2026, 1, 15, 3, 0)
+    assert run_loop(service, clock, 1) == [4 * HOUR]
+    assert day.garmin.calls == []
+
+    clock.now = datetime(2026, 1, 15, 22, 0)
+    assert run_loop(service, clock, 1) == [9 * HOUR]
+    assert day.briefs() == 1
+    assert clock.now == datetime(2026, 1, 16, 7, 0)
+
+
+def test_background_full_report_without_body_battery_every_30_minutes(service, day, clock):
+    day.battery = None
+
+    assert run_loop(service, clock, 2) == [30 * MINUTE] * 2
+    assert day.briefs() == 2
+
+    day.battery = 90
+    assert run_loop(service, clock, 1) == [3 * HOUR]
+
+
+def test_background_failure_without_body_battery_is_retried_in_30_minutes(service, day, clock):
+    day.battery = None
+    service.answer()
+    clock.forward(minutes=30)
+    day.down()
+
+    assert run_loop(service, clock, 1) == [30 * MINUTE]
+
+
+def test_background_waits_out_a_report_stored_by_someone_else(service, day, clock):
+    service.answer()
+    clock.forward(hours=1)
+
+    assert run_loop(service, clock, 1) == [2 * HOUR]
+    assert day.briefs() == 1
+
+
+def test_background_survives_an_unexpected_error(service, clock, monkeypatch, caplog):
+    def fail():
+        raise RuntimeError(RAW_ERROR)
+
+    monkeypatch.setattr(service, "refresh", fail)
+
+    assert run_loop(service, clock, 2) == [30 * MINUTE] * 2
+    own = [r for r in caplog.records if r.name == "garmin_mcp.widget"]
+    assert [r.getMessage().count("RuntimeError") for r in own] == [1, 1]
+    assert all(RAW_ERROR not in r.getMessage() and not r.exc_info for r in own)
+
+
+def test_background_task_lives_with_the_app(day, report_dir, monkeypatch):
+    """It starts and stops with the lifespan, and the MCP session manager still runs."""
+    events = []
+    started = threading.Event()
+
+    async def task(service):
+        events.append("start")
+        started.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            events.append("stop")
+
+    monkeypatch.setattr(widget, "keep_fresh", task)
+    with TestClient(make_app(report_dir)) as client:
+        assert started.wait(5)
+        assert events == ["start"]
+        assert connector_brief(client, {})["isError"] is False
+    assert events == ["start", "stop"]
+
+
+def test_background_task_does_not_start_without_the_widget(monkeypatch):
+    monkeypatch.setattr(widget, "keep_fresh", lambda *a: pytest.fail("no background task"))
+
+    with TestClient(remote.build_app(MAIN)) as client:
+        assert client.get("/health").status_code == 200

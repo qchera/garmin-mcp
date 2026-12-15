@@ -29,6 +29,9 @@ def isolated_env(tmp_path, monkeypatch):
         "GARMIN_MCP_HOST",
         "GARMIN_MCP_PORT",
         "GARMIN_API_IMPERSONATE",
+        "GARMIN_WIDGET_TOKEN",
+        "GARMIN_WIDGET_CYCLE",
+        "GARMIN_REPORT_DIR",
     ):
         monkeypatch.delenv(name, raising=False)
     return home
