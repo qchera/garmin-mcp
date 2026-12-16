@@ -1,14 +1,14 @@
 """The iPhone widget's answer (D11): the day's verdict, the next workout, the stored reports.
 
 `judge` and `next_workout` are the rules, `build_report` turns a `get_daily_brief` result into
-the day's report. `Widget` serves `GET /widget` (`answer`) from the stored report, refreshes it
-from Garmin in the background (`start_refresh`: one daemon thread at a time, started by `answer`
-and by the timer `keep_fresh`) and stores the report of a brief fetched through the connector
-(`record_brief`). All store through `_store_brief`. Contract and rules:
-docs/journal/feat-ios-widget.md.
+the day's report. `Widget` serves `GET /widget` (`answer`) from the stored report, gets it from
+Garmin in the background (`start_refresh`: one daemon thread at a time, started by `answer` and by
+the timer `keep_fresh`) when `schedule.Schedule` says something is due, and stores the report of a
+brief fetched through the connector (`record_brief`). All store through `_store_brief`. Contract
+and rules: docs/journal/feat-ios-widget.md.
 
-Garmin is reached only through the tools (`get_daily_brief`, `list_activities`), so the D7 cache
-applies. Logs carry exception classes and error codes, never Garmin's text or health values.
+Garmin is reached only through the tools (`get_sleep`, `get_daily_brief`, `list_activities`), so the D7
+cache applies. Logs carry exception classes and error codes, never Garmin's text or health values.
 `_now` is the wall clock; tests replace it together with `dates.today`.
 """
 
@@ -18,13 +18,28 @@ import threading
 import time as _time
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
-from datetime import date, datetime, time, timedelta
-from typing import Any, NamedTuple
+from datetime import date, datetime, timedelta
+from typing import Any
 
 import anyio
 
 from garmin_mcp import auth, cache, dates, shaping
-from garmin_mcp.reports import REPORT_FIELDS, Record, ReportStore, new_record
+from garmin_mcp.reports import REPORT_FIELDS, Record, ReportStore, empty_values, new_record
+from garmin_mcp.schedule import (
+    BRIEF_CALLS,
+    FAILURE_PAUSES,
+    HOUR,
+    LIST_CALLS,
+    LOGIN_REQUIRED,
+    PROBE_CALLS,
+    RATE_LIMITED,
+    UNAVAILABLE,
+    Schedule,
+    is_complete,
+    is_day,
+    is_full,
+    until_daytime,
+)
 from garmin_mcp.tools import activities, health
 
 logger = logging.getLogger(__name__)
@@ -38,19 +53,12 @@ MAX_RECOVERY_MIN = 24 * 60
 LOW_LEVELS = ("LOW", "POOR")
 
 WORKOUT_DAYS = 30
-FRESH_SECONDS = 3 * 60 * 60
-RETRY_SECONDS = 30 * 60
-BACKOFF_SECONDS = 60 * 60
+# How long after the workout list its "no workout today" is still claimed.
+LIST_CURRENT_SECONDS = HOUR
 # How long a request waits for Garmin when nothing is stored for today; the script gives up
 # after 15 seconds.
 ANSWER_SECONDS = 8
 REFRESH_THREAD = "garmin-widget-refresh"
-# Server-local hours in which the background task asks Garmin: from 07:00, before 23:00.
-DAY_START, DAY_END = time(7), time(23)
-
-LOGIN_REQUIRED = "login_required"
-RATE_LIMITED = "rate_limited"
-UNAVAILABLE = "unavailable"
 
 Workout = dict[str, str]
 
@@ -61,22 +69,6 @@ class Unavailable(Exception):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
-
-
-class Outcome(NamedTuple):
-    """How a refresh ended: the error code, if Garmin failed, and whether that leaves the stored
-    answer `stale` (a new brief without the workout list does not)."""
-
-    failure: str | None
-    stale: bool
-
-
-class BackOff(NamedTuple):
-    """No refresh for an hour after a rejected login or a rate limit."""
-
-    code: str
-    since: float
-    tokens: tuple[int, int] | None  # auth.token_stamp() right after the failure
 
 
 def _error_code(error: Exception) -> str:
@@ -158,8 +150,7 @@ def next_workout(last: Workout | None, cycle: Sequence[str]) -> str | None:
 
 def _empty_report(day: str) -> dict[str, Any]:
     """The report of a day nothing is known about."""
-    nulls = {field: dict.fromkeys(keys) if keys else None for field, keys in REPORT_FIELDS.items()}
-    return {**nulls, "date": day, "reasons": []}
+    return {**empty_values(), "date": day, "reasons": []}
 
 
 def _timestamp() -> str:
@@ -169,7 +160,7 @@ def _timestamp() -> str:
 # Part of the brief -> the report's fields that come from it.
 PART_FIELDS = {
     "training_readiness": ("readiness", "recovery_min"),
-    "sleep": ("sleep",),
+    "sleep": ("sleep", "resting_hr"),
     "hrv": ("hrv",),
 }
 
@@ -182,8 +173,8 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
     """The report of a `get_daily_brief` result.
 
     A part Garmin failed for keeps, as a whole, its values in `kept`, the same day's stored
-    report, and then also its `generated_at`: the report is only as new as its oldest part, so
-    it is not taken for a fresh one. A missing body battery keeps just its value: the wake-up
+    report, and then also its `generated_at`: the report is only as new as its oldest part.
+    Yesterday's summary is not about the day, so it keeps just its values. A missing body battery keeps just its value: the wake-up
     value does not change during the day, and the brief does not say whether it is missing or
     Garmin failed.
     """
@@ -192,19 +183,23 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
     values = {
         "readiness": {"score": readiness["score"], "level": readiness["level"]},
         "recovery_min": readiness["recovery_time_min"],
-        "sleep": {"total_min": sleep["total_min"], "score": sleep["score"]},
+        "sleep": {key: sleep[key] for key in REPORT_FIELDS["sleep"]},
+        "resting_hr": sleep["resting_hr"],
         "hrv": {
             "last_night": hrv["last_night_avg"],
             "low": hrv["baseline_low"],
             "high": hrv["baseline_upper"],
         },
         "body_battery": brief["body_battery_at_wake"],
+        "yesterday": {key: brief["yesterday"][key] for key in REPORT_FIELDS["yesterday"]},
     }
     if kept is not None:
         for part, fields in PART_FIELDS.items():
             if _is_failed(brief[part]):
                 values.update({field: kept[field] for field in fields})
                 generated_at = kept["generated_at"]
+        if _is_failed(brief["yesterday"]):
+            values["yesterday"] = kept["yesterday"]
         if values["body_battery"] is None:
             values["body_battery"] = kept["body_battery"]
     verdict, reasons = judge(
@@ -225,49 +220,22 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
     }
 
 
-def _main_values(report: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        report["readiness"]["score"],
-        report["sleep"]["total_min"],
-        report["hrv"]["last_night"],
-    )
-
-
-def is_complete(report: dict[str, Any]) -> bool:
-    """Readiness score, sleep and HRV are all there."""
-    return None not in _main_values(report)
-
-
 def _is_empty(report: dict[str, Any]) -> bool:
-    return all(value is None for value in (*_main_values(report), report["body_battery"]))
+    return (
+        report["readiness"]["score"] is None
+        and report["sleep"]["total_min"] is None
+        and report["hrv"]["last_night"] is None
+        and report["body_battery"] is None
+    )
 
 
 def _age(timestamp: str) -> float:
     return _now() - datetime.fromisoformat(timestamp).timestamp()
 
 
-def _fresh_seconds(report: dict[str, Any]) -> float:
-    """How long a full report is fresh: 3 hours, but 30 minutes without the body battery, as the
-    brief does not say whether Garmin failed for it."""
-    return RETRY_SECONDS if report["body_battery"] is None else FRESH_SECONDS
-
-
-def _is_fresh(report: dict[str, Any]) -> bool:
-    return is_complete(report) and 0 <= _age(report["generated_at"]) < _fresh_seconds(report)
-
-
 def _is_recent(timestamp: str | None) -> bool:
     """Young enough for Garmin's answer to be still in the D7 cache."""
     return timestamp is not None and 0 <= _age(timestamp) < cache.RECENT_TTL_SECONDS
-
-
-def _brief_due(record: Record | None) -> bool:
-    report = record and record["report"]
-    return not report or not (_is_fresh(report) or _is_recent(report["generated_at"]))
-
-
-def _list_due(record: Record | None) -> bool:
-    return record is None or not _is_recent(record["listed_at"])
 
 
 def _same_values(old: dict[str, Any], new: dict[str, Any]) -> bool:
@@ -300,28 +268,27 @@ class Widget:
         # Guards the fields below; never held during a Garmin call.
         self._lock = threading.Lock()
         self._running: Future[None] | None = None
-        self._last = Outcome(None, stale=False)
-        self._back_off: BackOff | None = None
-        self._connector_briefs = 0  # how many times record_brief cleared the two above
+        self._schedule = Schedule()
+        self._connector_briefs = 0  # how many times record_brief ended the pauses
 
     async def answer(self) -> dict[str, Any]:
         """The `GET /widget` payload; Unavailable when there is nothing to show.
 
         Today's stored report is served at once, and the refresh it may be due for is seen by
         the next request. Only without one, or with one that has no values yet, does the request
-        wait, up to ANSWER_SECONDS.
+        wait for a refresh, if one runs, up to ANSWER_SECONDS.
         """
         today = dates.today()
         record = self._store.get(today)
-        if _brief_due(record) or _list_due(record):
-            try:
-                refresh = self.start_refresh()
-            except Exception as error:  # noqa: BLE001 - the stored report can still be served
-                logger.warning("Widget refresh did not start: %s", type(error).__name__)
-                refresh = None
-            if refresh is not None and (record is None or _is_empty(record["report"])):
-                await _finished(refresh, ANSWER_SECONDS)
-                record = self._store.get(today)
+        nothing = record is None and self._store.get(today - timedelta(days=1)) is None
+        try:
+            refresh = self.start_refresh(at_night=nothing)
+        except Exception as error:  # noqa: BLE001 - the stored report can still be served
+            logger.warning("Widget refresh did not start: %s", type(error).__name__)
+            refresh = None
+        if refresh is not None and (record is None or _is_empty(record["report"])):
+            await _finished(refresh, ANSWER_SECONDS)
+            record = self._store.get(today)
         return self._payload(today, record)
 
     def record_brief(self, brief: dict[str, Any]) -> None:
@@ -334,20 +301,28 @@ class Widget:
         kept = record and record["report"]
         repeated = kept is not None and _same_fetch(kept, build_report(brief, kept))
         if self._store_brief(brief) and not repeated:
+            record = self._store.get(today)
+            done = record is not None and is_full(record["report"])
             with self._lock:
-                self._last, self._back_off = Outcome(None, stale=False), None
+                self._schedule.connector_answered(_now(), done=done)
                 self._connector_briefs += 1
 
     # --- refreshing ---
 
-    def start_refresh(self) -> Future[None] | None:
-        """The running refresh, or a new one; None during a back-off.
+    def start_refresh(self, *, at_night: bool = False) -> Future[None] | None:
+        """The running refresh, or a new one if something is due. At night none starts, except
+        for a request that has nothing at all to show (`at_night`).
 
         A daemon thread of its own: a hung Garmin call takes no thread of the pool the MCP tools
         run on, and does not keep the process from exiting.
         """
         with self._lock:
-            if self._running is None and not self._back_off_left():
+            now = _now()
+            if (
+                self._running is None
+                and (at_night or is_day(now))
+                and self._schedule.is_due(now, self._store.get(dates.today()))
+            ):
                 refresh: Future[None] = Future()
                 refresh.set_running_or_notify_cancel()
                 threading.Thread(
@@ -361,52 +336,73 @@ class Widget:
 
     def _run(self, refresh: Future[None], connector_briefs: int) -> None:
         """The refresh thread. `connector_briefs`: the counter when it started."""
-        outcome, back_off = Outcome(UNAVAILABLE, stale=True), None
         try:
-            outcome = self.refresh()
-            if outcome.failure in (LOGIN_REQUIRED, RATE_LIMITED):
-                # The stamp is taken after the failure: on a 401 the library itself saves
-                # refreshed tokens before it raises, and that must not end the back-off. The
-                # cost: a login the owner made during this refresh is noticed an hour late.
-                back_off = BackOff(outcome.failure, _now(), auth.token_stamp())
+            self.refresh(connector_briefs)
         except Exception as error:  # noqa: BLE001 - the next refresh must be able to start
-            outcome = Outcome(self._failed(error), stale=True)
+            self._failed(error)
+            with self._lock:
+                # Which part it was is not known; without a pause the timer would spin.
+                self._schedule.failed_brief(_now(), UNAVAILABLE)
+                self._schedule.failed_list(_now(), UNAVAILABLE)
         finally:
             with self._lock:
                 self._running = None
-                # A brief the connector got meanwhile is newer than this failure.
-                if outcome.failure is None or connector_briefs == self._connector_briefs:
-                    self._last, self._back_off = outcome, back_off
             refresh.set_result(None)
 
-    def _back_off_left(self) -> float:
-        """Seconds until Garmin may be asked again. New tokens end the wait for a login."""
-        held = self._back_off
-        if held is None or (held.code == LOGIN_REQUIRED and auth.token_stamp() != held.tokens):
-            return 0
-        passed = _now() - held.since
-        return BACKOFF_SECONDS - passed if 0 <= passed < BACKOFF_SECONDS else 0
-
-    def refresh(self) -> Outcome:
+    def refresh(self, connector_briefs: int) -> None:
         """Ask Garmin for what is due and store it. Blocks; runs in the refresh thread."""
         today = dates.today()
-        record = self._store.get(today)
-        brief_due = _brief_due(record)
-        if brief_due:
+        for wait, fetch, failed in (
+            (self._schedule.brief_wait, self._refresh_brief, self._schedule.failed_brief),
+            (self._schedule.list_wait, self._refresh_list, self._schedule.failed_list),
+        ):
+            record = self._store.get(today)
+            with self._lock:
+                due = wait(_now(), record) == 0
+            if not due:
+                continue
             try:
-                if not self._store_brief(health.get_daily_brief(today.isoformat())):
-                    logger.warning("Widget refresh: no part of the brief is new")
-                    return Outcome(UNAVAILABLE, stale=True)
-            except Exception as error:  # noqa: BLE001 - whatever it is, the stored report stays
-                return Outcome(self._failed(error), stale=True)
-        if _list_due(record):
-            try:
-                last = self._fetch_last_workout(today)
-            except Exception as error:  # noqa: BLE001 - the same for the stored workout
-                return Outcome(self._failed(error), stale=not brief_due)
-            listed = {"last_workout": last, "listed_at": _timestamp()}
-            self._store.update(today, lambda old, _: old and {**old, **listed})
-        return Outcome(None, stale=False)
+                fetch(today, record)
+            except Exception as error:  # noqa: BLE001 - whatever it is, the stored data stays
+                code = self._failed(error)
+                with self._lock:
+                    # A brief the connector got meanwhile is newer than this failure.
+                    if connector_briefs == self._connector_briefs:
+                        failed(_now(), code)
+
+    def _spend(self, calls: int) -> None:
+        with self._lock:
+            self._schedule.spend(_now(), calls)
+
+    def _refresh_brief(self, today: date, record: Record | None) -> None:
+        """The day's brief; before the night's sleep is there, one call to see whether it is."""
+        day = today.isoformat()
+        retry = record is not None and record["report"]["sleep"]["total_min"] is not None
+        calls = BRIEF_CALLS
+        if not retry:
+            self._spend(PROBE_CALLS)
+            night = health.get_sleep(day)["nights"][0]
+            if _is_failed(night):
+                raise auth.GarminUnavailable("sleep")
+            if night["total_min"] is not None:
+                calls -= PROBE_CALLS  # the brief takes the sleep from the D7 cache
+            else:
+                with self._lock:
+                    forced = self._schedule.no_sleep(_now())
+                if not forced:
+                    return
+        self._spend(calls)
+        if not self._store_brief(health.get_daily_brief(day)):
+            raise auth.GarminUnavailable("brief")
+        with self._lock:
+            self._schedule.got_brief(_now(), retry=retry)
+
+    def _refresh_list(self, today: date, _record: Record | None) -> None:
+        self._spend(LIST_CALLS)
+        listed = {"last_workout": self._fetch_last_workout(today), "listed_at": _timestamp()}
+        self._store.update(today, lambda old, _: old and {**old, **listed})
+        with self._lock:
+            self._schedule.got_list(_now())
 
     def _failed(self, error: Exception) -> str:
         code = _error_code(error)
@@ -449,29 +445,34 @@ class Widget:
     # --- answering ---
 
     def _payload(self, today: date, record: Record | None) -> dict[str, Any]:
-        """The contract's JSON from today's `record`; without one, stale, with yesterday's report
-        as `previous` and its workout."""
+        """The contract's JSON from today's `record`; without one, with yesterday's report as
+        `previous` and its workout."""
         with self._lock:
-            last_pass = self._last
+            day = self._schedule.day(_now())
+            failure, asked = day.failure, day.probes > 0
         previous = self._store.get(today - timedelta(days=1))
         source = record or previous
         if source is None:
-            raise Unavailable(last_pass.failure or UNAVAILABLE)
+            if failure is not None or not asked:
+                raise Unavailable(failure or UNAVAILABLE)
+            source = new_record({}, None)  # Garmin answered: the night is not there yet
 
         last = source["last_workout"]
         following = next_workout(last, self._cycle)
-        # Garmin listed the workouts today. Not known for a stored one that has left the cycle.
-        listed = record is not None and record["listed_at"] is not None
+        # No workout today is known only from a recent list, and not when the stored workout has
+        # left the cycle.
+        listed_at = record and record["listed_at"]
+        listed = listed_at is not None and 0 <= _age(listed_at) <= LIST_CURRENT_SECONDS
         if last is not None and following is None:
             last, listed = None, False
         trained_today = False if listed else None
         if last is not None and last["date"] == today.isoformat():
             trained_today = True
 
-        fields = ("date", "verdict", "readiness", "sleep", "hrv", "body_battery")
+        fields = ("date", "verdict", "readiness", "sleep", "hrv", "body_battery", "resting_hr")
         return {
             **(record["report"] if record else _empty_report(today.isoformat())),
-            "stale": record is None or last_pass.stale,
+            "stale": failure is not None,
             "next_workout": following,
             "last_workout": last,
             "trained_today": trained_today,
@@ -479,30 +480,13 @@ class Widget:
         }
 
     def next_delay(self) -> float:
-        """Seconds until the background task's next refresh: when a full report expires, but 30
-        minutes after a failure or without such a report, and not before a back-off ends."""
+        """Seconds until the background task's next refresh."""
         record = self._store.get(dates.today())
         with self._lock:
-            failure, held = self._last.failure, self._back_off_left()
-        delay = RETRY_SECONDS
-        if record is not None and _is_fresh(record["report"]):
-            report = record["report"]
-            left = _fresh_seconds(report) - _age(report["generated_at"])
-            delay = min(left, RETRY_SECONDS) if failure else left
-        return max(delay, held, 1)
+            return max(self._schedule.next_wait(_now(), record), 1)
 
 
 # --- background task -----------------------------------------------------------------------
-
-
-def _wait_for_daytime(delay: float) -> float:
-    """`delay`, extended to the next 07:00 when it would end at night (server's local time)."""
-    now = _now()
-    wake = datetime.fromtimestamp(now + delay)
-    if DAY_START <= wake.time() < DAY_END:
-        return delay
-    morning = wake.date() if wake.time() < DAY_START else wake.date() + timedelta(days=1)
-    return datetime.combine(morning, DAY_START).timestamp() - now
 
 
 async def keep_fresh(
@@ -513,9 +497,6 @@ async def keep_fresh(
     It shares the refresh with `/widget` requests. Cancelling it at shutdown does not wait for a
     Garmin call that is still running.
     """
-    night = _wait_for_daytime(0)
-    if night:
-        await sleep(night)
     while True:
         try:
             refresh = widget.start_refresh()
@@ -524,5 +505,5 @@ async def keep_fresh(
             delay = widget.next_delay()
         except Exception as error:  # noqa: BLE001 - the loop must outlive any bug in one pass
             logger.warning("Background report failed: %s", type(error).__name__)
-            delay = RETRY_SECONDS
-        await sleep(_wait_for_daytime(delay))
+            delay = until_daytime(_now(), FAILURE_PAUSES[0])
+        await sleep(delay)
