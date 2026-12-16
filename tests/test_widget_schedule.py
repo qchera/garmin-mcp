@@ -6,6 +6,7 @@ and workout name here is synthetic.
 
 import asyncio
 import json
+import math
 import time
 from datetime import datetime, timedelta
 
@@ -16,6 +17,7 @@ from test_widget import (
     HOUR,
     OUTAGE,
     RATE_LIMIT,
+    REJECTED,
     TODAY,
     YESTERDAY,
     activity,
@@ -413,7 +415,7 @@ def test_an_incomplete_report_is_retried_twice(service, day, clock, missing):
 
     seen = calls_at(service, day, clock, 15 * 60)
 
-    assert [time for time, _ in seen] == ["07:00", "07:30", "08:30"]
+    assert [time for time, _ in seen] == ["07:00", "07:30", "09:00"]
     assert day.briefs() == 3
 
 
@@ -482,7 +484,7 @@ def test_failed_briefs_leave_both_retries_of_missing_data(service, day, clock):
     day.up()
     seen += calls_at(service, day, clock, 14 * 60)
 
-    assert brief_times(seen) == ["07:00", "07:30", "08:00", "09:00"]
+    assert brief_times(seen) == ["07:00", "07:30", "08:00", "09:30"]
 
 
 def test_a_failed_summary_of_yesterday_is_retried_and_is_not_stale(service, day, clock):
@@ -536,7 +538,7 @@ def test_a_restart_repeats_neither_brief(service, day, clock, report_dir, restar
 
 def test_a_restart_does_not_retry_what_was_given_up(service, day, clock, report_dir):
     set_data(day, {**SYNCED, "battery": None})
-    calls_at(service, day, clock, 2 * 60)
+    calls_at(service, day, clock, 2 * 60 + 1)
     cache.clear()
 
     assert brief_times(calls_at(new_widget(report_dir), day, clock, 12 * 60)) == []
@@ -617,6 +619,112 @@ def test_failures_at_night_leave_the_morning_enough_calls(day, clock):
     assert seen[-1] == ("22:30", LIST)
     assert len(brief_times(seen)) == 2
     assert len(day.garmin.calls) <= DAILY_CALLS
+
+
+# --- review of PR 7, round 2 ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "times", [[at(4, 30)], [at(3), at(5, 10)], [at(3), at(7, 30)]], ids=["one", "two", "and-7:30"]
+)
+def test_a_connector_brief_at_night_does_not_start_the_confirmation(service, day, clock, times):
+    """The two hours count from 07:00 at the earliest, so nothing finishes the day before 09:00."""
+    set_data(day, EARLY)
+    for moment in times:
+        clock.now = moment
+        service.record_brief(widget.health.get_daily_brief(TODAY))
+    clock.now = max(at(7), clock.now)
+    seen = calls_at(service, day, clock, (at(8, 45) - clock.now).seconds // 60)
+    assert brief_times(seen) == []
+    set_data(day, SYNCED)
+    seen += calls_at(service, day, clock, 12 * 60)
+
+    assert brief_times(seen) == ["09:00"]
+    body = ask(service)
+    assert (body["sleep"]["total_min"], body["verdict"]) == (430, "hard")
+
+
+def test_a_night_first_start_is_confirmed_at_nine(day, clock):
+    set_data(day, EARLY)
+    clock.now = at(4)
+    service = new_widget()
+    seen = calls_at(service, day, clock, 4 * 60 + 45)
+    set_data(day, SYNCED)
+    seen += calls_at(service, day, clock, 12 * 60)
+
+    assert brief_times(seen) == ["04:00", "09:00"]
+    assert ask(service)["sleep"]["total_min"] == 430
+
+
+@pytest.mark.parametrize("missing", ["score", "hrv", "battery"])
+def test_the_last_retry_confirms_a_partial_night_that_lacks_something(service, day, clock, missing):
+    set_data(day, {**EARLY, missing: None})
+    seen = calls_at(service, day, clock, 105)
+    set_data(day, {**SYNCED, missing: None})
+    seen += calls_at(service, day, clock, 12 * 60)
+
+    assert brief_times(seen) == ["07:00", "07:30", "09:00"]
+    assert ask(service)["sleep"]["total_min"] == 430
+
+
+def test_a_last_retry_that_fills_the_report_is_confirmed(service, day, clock):
+    set_data(day, {**EARLY, "hrv": None})
+    seen = calls_at(service, day, clock, 105)
+    set_data(day, SYNCED)
+    seen += calls_at(service, day, clock, 12 * 60)
+
+    assert brief_times(seen) == ["07:00", "07:30", "09:00", "11:00"]
+    assert ask(service)["verdict"] == "hard"
+
+
+def test_a_connector_brief_does_not_bring_the_last_retry_forward(service, day, clock):
+    set_data(day, {**EARLY, "hrv": None})
+    calls_at(service, day, clock, 35)
+    service.record_brief(widget.health.get_daily_brief(TODAY))
+
+    assert brief_times(calls_at(service, day, clock, 12 * 60)) == ["09:00"]
+
+
+@pytest.mark.parametrize(
+    ("error", "code"), [(REJECTED, "login_required"), (RATE_LIMIT, "rate_limited")]
+)
+@pytest.mark.parametrize("start", [at(6, 50), at(0) - timedelta(minutes=10)], ids=["7:00", "0:00"])
+def test_a_back_off_keeps_its_code_when_the_counters_start_anew(day, clock, error, code, start):
+    clock.now = start
+    day.down(error)
+    service = new_widget()
+    for _ in range(59):
+        with pytest.raises(widget.Unavailable) as caught:
+            asyncio.run(service.answer())
+        settle()
+        assert caught.value.code == code, clock.now
+        clock.forward(minutes=1)
+    assert len(day.garmin.calls) == 1
+
+
+@pytest.mark.parametrize(("spent", "wait"), [(24, 0), (25, math.inf)])
+def test_a_confirming_brief_that_just_fits_the_cap_is_made(spent, wait):
+    """It needs no probe: 5 calls, and one is kept for the evening list."""
+    now = at(12).timestamp()
+    report = {"sleep": {"total_min": 430}}
+    record = {
+        **reports.new_record(report, None),
+        "full_at": at(8).astimezone().isoformat(timespec="seconds"),
+    }
+    schedule = Schedule()
+    schedule.spend(now, spent)
+
+    assert schedule.brief_wait(now, record) == wait
+    assert schedule.brief_wait(now, None) == math.inf  # this one would probe
+
+
+def test_the_night_cap_holds_the_brief_only_until_seven():
+    now = at(5).timestamp()
+    schedule = Schedule()
+    schedule.spend(now, 10)
+
+    assert schedule.brief_wait(now, None) == 2 * HOUR
+    assert schedule.next_wait(now, None) == 2 * HOUR
 
 
 # --- failures -------------------------------------------------------------------------------

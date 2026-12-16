@@ -36,9 +36,9 @@ from garmin_mcp.schedule import (
     RATE_LIMITED,
     UNAVAILABLE,
     Schedule,
-    has_sleep,
     is_complete,
     is_day,
+    needs_probe,
     until_daytime,
 )
 from garmin_mcp.tools import activities, health
@@ -386,7 +386,7 @@ class Widget:
         """The day's brief; before the night's sleep is there, one call to see whether it is."""
         day = today.isoformat()
         calls = BRIEF_CALLS
-        if record is None or not has_sleep(record["report"]):
+        if needs_probe(record):
             self._spend(PROBE_CALLS)
             night = health.get_sleep(day)["nights"][0]
             if health.failed_parts({"sleep": night}):
@@ -464,11 +464,12 @@ class Widget:
         with self._lock:
             day = self._schedule.day(_now())
             failure, asked = day.failure, day.probes > 0
+            held = self._schedule.back_off_code(_now())
         previous = self._store.get(today - timedelta(days=1))
         source = record or previous
         if source is None:
             if failure is not None or not asked:
-                raise Unavailable(failure or UNAVAILABLE)
+                raise Unavailable(failure or held or UNAVAILABLE)
             source = new_record({}, None)  # Garmin answered: the night is not there yet
 
         last = source["last_workout"]

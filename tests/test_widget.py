@@ -920,7 +920,7 @@ def test_background_full_report_is_confirmed_once(service, day, clock, report_di
 def test_background_incomplete_report_is_retried_twice(service, day, clock):
     day.score = None
 
-    assert run_loop(service, clock, 3) == [30 * MINUTE, HOUR, 11.5 * HOUR]
+    assert run_loop(service, clock, 3) == [30 * MINUTE, 1.5 * HOUR, 11 * HOUR]
     assert day.briefs() == 3
 
 
