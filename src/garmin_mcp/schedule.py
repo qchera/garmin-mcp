@@ -38,8 +38,8 @@ EVENING_LIST = time(22, 30)
 FAILURE_PAUSES = (30 * MINUTE, HOUR, 3 * HOUR)
 # The pause after the day's 1st, 2nd, ... probe that found no sleep.
 PROBE_PAUSES = (30 * MINUTE,) * 6 + (HOUR, 3 * HOUR)
-# The probe after which the brief is fetched even without sleep: a night without the watch may
-# still have a readiness score.
+# From this probe on the brief is fetched even without sleep, until that succeeds once: a night
+# without the watch may still have a readiness score.
 FORCED_BRIEF_PROBE = 6
 # The pause before the 1st and the 2nd retry of a report that lacks something.
 RETRY_PAUSES = (30 * MINUTE, HOUR)
@@ -132,6 +132,7 @@ class _Day:
     calls: int = 0
     probes: int = 0  # how many found no sleep
     retries: int = 0  # how many briefs were asked for a report that lacks something
+    briefed: bool = False  # a brief was fetched
     failure: str | None = None  # the error code, if the last attempt to get the report failed
     brief: _Pause = field(default_factory=_Pause)
     workouts: _Pause = field(default_factory=_Pause)
@@ -205,15 +206,19 @@ class Schedule:
         self.day(now).calls += calls
 
     def no_sleep(self, now: float) -> bool:
-        """A probe found no sleep. Whether the brief is to be fetched nevertheless."""
+        """A probe found no sleep. Whether the brief is to be fetched nevertheless; then that
+        call's outcome sets the pause, so that failures in a row are counted."""
         day = self.day(now)
         day.probes += 1
+        if day.probes >= FORCED_BRIEF_PROBE and not day.briefed:
+            return True
         day.failure = None
         day.brief.start(now, _step(PROBE_PAUSES, day.probes))
-        return day.probes == FORCED_BRIEF_PROBE
+        return False
 
     def got_brief(self, now: float, *, retry: bool) -> None:
         day = self.day(now)
+        day.briefed = True
         day.retries += retry
         day.failure = None
         day.brief.start(now, _step(RETRY_PAUSES, day.retries + 1))

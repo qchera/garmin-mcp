@@ -162,6 +162,18 @@ def test_calls_of_a_simulated_day(day, clock, request, scenario, most, briefs, l
 
 
 @pytest.mark.parametrize("phone", [None, 30])
+def test_a_forced_brief_failing_all_day_stays_under_the_cap(day, clock, phone):
+    day.down(methods=[name for name in BRIEF_METHODS if name != "get_sleep_data"])
+
+    result = simulate(day, clock, phone=phone, sync=None)
+
+    print(f"\nLOAD watch not worn, the brief fails, phone={phone}: {result}")
+    assert result["night"] == 0
+    assert result["briefs"] > 1
+    assert result["total"] <= DAILY_CALLS
+
+
+@pytest.mark.parametrize("phone", [None, 30])
 def test_one_part_failing_all_day_stays_under_the_cap(day, clock, phone):
     clock.now = datetime(2026, 1, 14, 22, 0)
     day.down(methods=["get_hrv_data_range"])
@@ -258,6 +270,38 @@ def test_data_after_the_forced_brief_is_taken(service, day, clock):
     clock.now = at(11)
 
     assert ask(service)["verdict"] == "hard"
+
+
+def forced_briefs(seen):
+    return [time for time, methods in seen if set(BRIEF_METHODS) <= set(methods)]
+
+
+def test_a_failed_forced_brief_is_tried_again_until_one_succeeds(service, day, clock):
+    """A night without the watch: the score is there, but Garmin fails at the 6th probe."""
+    day.score = 33
+    clock.now = at(7)
+    seen = calls_at(service, day, clock, 2 * 60 + 25)
+    day.down(methods=[name for name in BRIEF_METHODS if name != "get_sleep_data"])
+    seen += calls_at(service, day, clock, 10)
+    assert ask(service)["stale"] is True
+    day.up()
+    seen += calls_at(service, day, clock, 12 * 60)
+
+    assert forced_briefs(seen) == ["09:30", "10:00"]
+    later = [methods for time, methods in seen if time > "10:00"]
+    assert later == [PROBE] * len(later) != []
+    body = ask(service)
+    assert (body["readiness"]["score"], body["stale"]) == (33, False)
+
+
+def test_pauses_grow_while_the_forced_brief_fails(service, day, clock):
+    """The probes that do answer in between do not reset them; then the cap stops it."""
+    day.down(methods=[name for name in BRIEF_METHODS if name != "get_sleep_data"])
+
+    seen = calls_at(service, day, clock, 16 * 60)
+
+    assert forced_briefs(seen) == ["09:30", "10:00", "11:00", "14:00"]
+    assert len(day.garmin.calls) <= DAILY_CALLS
 
 
 # --- a report that lacks something ----------------------------------------------------------
@@ -361,15 +405,22 @@ def test_the_cap_holds_whatever_resets_the_pauses(service, day, clock):
 
 
 @pytest.mark.parametrize("back", [timedelta(minutes=5), timedelta(days=1)])
-def test_a_clock_set_back_does_not_stop_or_flood(service, day, clock, back):
+def test_a_clock_set_back_does_not_stop_or_flood(day, clock, back):
+    """The pause that began at 12:00, now in the future, is dropped; the next one holds."""
+    clock.now = at(12)
     day.down()
-    ask(service)
+    service = new_widget()
+    tick(service)
     clock.now -= back
-    clock.now = clock.now.replace(hour=12)
-    calls = len(day.garmin.calls)
+    day.garmin.calls.clear()
 
-    assert len(calls_at(service, day, clock, 25)) <= 1
-    assert len(day.garmin.calls) <= calls + 1
+    made = []
+    for _ in range(25):
+        tick(service)
+        made.append(len(day.garmin.calls))
+        clock.forward(minutes=1)
+
+    assert made == [1] * 25  # at once, and then not again
 
 
 # --- night ----------------------------------------------------------------------------------
