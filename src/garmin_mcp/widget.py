@@ -4,12 +4,12 @@
 the day's report. `Widget` serves `GET /widget` (`answer`) from the stored report, gets it from
 Garmin in the background (`start_refresh`: one daemon thread at a time, started by `answer` and by
 the timer `keep_fresh`) when `schedule.Schedule` says something is due, and stores the report of a
-brief fetched through the connector (`record_brief`). All store through `_store_brief`. Contract
+brief fetched through the connector (`record_brief`). Both store through `_store_brief`. Contract
 and rules: docs/journal/feat-ios-widget.md.
 
-Garmin is reached only through the tools (`get_sleep`, `get_daily_brief`, `list_activities`), so
-the D7 cache applies. Logs carry exception classes and error codes, never Garmin's text or health
-values.
+Garmin is reached only through `health.get_sleep`, `health.brief_and_failures` (the brief tool's
+body) and `activities.list_activities`, so the D7 cache applies. Logs carry exception classes and
+error codes, never Garmin's text or health values.
 `_now` is the wall clock; tests replace it together with `dates.today`.
 """
 
@@ -39,7 +39,6 @@ from garmin_mcp.schedule import (
     has_sleep,
     is_complete,
     is_day,
-    is_full,
     until_daytime,
 )
 from garmin_mcp.tools import activities, health
@@ -164,21 +163,20 @@ PART_FIELDS = {
     "training_readiness": ("readiness", "recovery_min"),
     "sleep": ("sleep", "resting_hr"),
     "hrv": ("hrv",),
+    "body_battery_at_wake": ("body_battery",),
 }
 
 
-def _is_failed(part: dict[str, Any]) -> bool:
-    return part.get("error") == health.UNAVAILABLE
-
-
-def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_report(
+    brief: dict[str, Any], failed: set[str], kept: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The report of a `get_daily_brief` result.
 
-    A part Garmin failed for keeps, as a whole, its values in `kept`, the same day's stored
-    report, and then also its `generated_at`: the report is only as new as its oldest part.
-    Yesterday's summary is not about the day, so it keeps just its values. A missing body battery
-    keeps just its value: the wake-up value does not change during the day, and the brief does
-    not say whether it is missing or Garmin failed.
+    A part in `failed` keeps, as a whole, its values in `kept`, the same day's stored report, and
+    then also its `generated_at`: the report is only as new as its oldest part. Yesterday's
+    summary is not about the day, so it keeps just its values. A missing body battery also keeps
+    just its value: the wake-up value does not change during the day, and the connector's brief
+    does not say whether it is missing or Garmin failed.
     """
     generated_at = _timestamp()
     readiness, sleep, hrv = brief["training_readiness"], brief["sleep"], brief["hrv"]
@@ -197,10 +195,10 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
     }
     if kept is not None:
         for part, fields in PART_FIELDS.items():
-            if _is_failed(brief[part]):
+            if part in failed:
                 values.update({field: kept[field] for field in fields})
                 generated_at = kept["generated_at"]
-        if _is_failed(brief["yesterday"]):
+        if "yesterday" in failed:
             values["yesterday"] = kept["yesterday"]
         if values["body_battery"] is None:
             values["body_battery"] = kept["body_battery"]
@@ -295,18 +293,26 @@ class Widget:
 
     def record_brief(self, brief: dict[str, Any]) -> None:
         """Store the report of a brief the connector fetched, when it is today's. One that came
-        from Garmin, not from the D7 cache, also shows that Garmin answers again."""
+        from Garmin, not from the D7 cache, also shows that Garmin answers again.
+
+        The brief does not say whether Garmin failed for today's summary. So without a body
+        battery it is not taken for a clean one: the widget then asks itself."""
         today = dates.today()
         if brief["date"] != today.isoformat():
             return
         record = self._store.get(today)
         kept = record and record["report"]
-        repeated = kept is not None and _same_fetch(kept, build_report(brief, kept))
-        if self._store_brief(brief) and not repeated:
-            record = self._store.get(today)
-            done = record is not None and is_full(record["report"])
+        failed = health.failed_parts(brief)
+        clean = not failed and brief["body_battery_at_wake"] is not None
+        repeated = kept is not None and _same_fetch(kept, build_report(brief, failed, kept))
+        if self._store_brief(brief, failed) and not repeated:
             with self._lock:
-                self._schedule.connector_answered(_now(), done=done)
+                self._store.update(
+                    today,
+                    lambda old, _: (
+                        old and self._schedule.connector_answered(_now(), old, clean=clean)
+                    ),
+                )
                 self._connector_briefs += 1
 
     # --- refreshing ---
@@ -379,12 +385,11 @@ class Widget:
     def _refresh_brief(self, today: date, record: Record | None) -> None:
         """The day's brief; before the night's sleep is there, one call to see whether it is."""
         day = today.isoformat()
-        retry = record is not None and has_sleep(record["report"])
         calls = BRIEF_CALLS
-        if not retry:
+        if record is None or not has_sleep(record["report"]):
             self._spend(PROBE_CALLS)
             night = health.get_sleep(day)["nights"][0]
-            if _is_failed(night):
+            if health.failed_parts({"sleep": night}):
                 raise auth.GarminUnavailable("sleep")
             if night["total_min"] is not None:
                 calls -= PROBE_CALLS  # the brief takes the sleep from the D7 cache
@@ -394,10 +399,16 @@ class Widget:
                 if not forced:
                     return
         self._spend(calls)
-        if not self._store_brief(health.get_daily_brief(day)):
+        brief, failed = health.brief_and_failures(day)
+        if not self._store_brief(brief, failed):
             raise auth.GarminUnavailable("brief")
         with self._lock:
-            self._schedule.got_brief(_now(), retry=retry)
+            if failed:
+                self._schedule.got_parts(_now())
+            else:
+                self._store.update(
+                    today, lambda old, _: old and self._schedule.got_brief(_now(), old)
+                )
 
     def _refresh_list(self, today: date, _record: Record | None) -> None:
         self._spend(LIST_CALLS)
@@ -411,21 +422,22 @@ class Widget:
         logger.warning("Widget refresh failed: %s (%s)", code, type(error).__name__)
         return code
 
-    def _store_brief(self, brief: dict[str, Any]) -> bool:
+    def _store_brief(self, brief: dict[str, Any], failed_parts: set[str]) -> bool:
         """Store the brief's report, merged with the day's stored one unless that is better.
-        False when Garmin failed for a part and the other parts add nothing to what is stored."""
-        degraded = any(_is_failed(brief[part]) for part in PART_FIELDS)
+        False when Garmin failed for a part about the day and the other parts add nothing to what
+        is stored."""
+        degraded = not failed_parts.isdisjoint(PART_FIELDS)
         failed = False
 
         def merge(old: Record | None, previous: Record | None) -> Record | None:
             nonlocal failed
             if old is None:
-                report = build_report(brief)
+                report = build_report(brief, failed_parts)
                 failed = degraded and _is_empty(report)
                 workout = previous and previous["last_workout"]
                 return None if failed else new_record(report, workout)
             kept = old["report"]
-            report = build_report(brief, kept)
+            report = build_report(brief, failed_parts, kept)
             downgrade = is_complete(kept) and not is_complete(report)
             failed = degraded and (downgrade or _same_values(kept, report))
             if failed or downgrade or _same_fetch(kept, report):

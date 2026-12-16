@@ -190,14 +190,34 @@ def get_daily_brief(date: str | None = None) -> dict[str, Any]:
     Built from the single tools, so it makes the same `auth.call` calls and shares their cache;
     a part Garmin cannot answer carries its D6 `error`, the others still return.
     """
+    return brief_and_failures(date)[0]
+
+
+def failed_parts(parts: dict[str, Any]) -> set[str]:
+    """The keys of the brief's parts Garmin failed for (`unavailable`)."""
+    return {
+        name
+        for name, part in parts.items()
+        if isinstance(part, dict) and part.get("error") == UNAVAILABLE
+    }
+
+
+def brief_and_failures(date: str | None = None) -> tuple[dict[str, Any], set[str]]:
+    """`get_daily_brief(date)` and its failed parts. Unlike the brief itself, the set also names
+    `body_battery_at_wake` when Garmin failed for the summary of `date` (the widget, D11)."""
     day = dates.today() if date is None else parse_date(date, "date")
     iso = day.isoformat()
     yesterday, today_summary = get_daily_summary((day - timedelta(days=1)).isoformat(), iso)["days"]
-    return {
-        "date": iso,
+    parts = {
         "sleep": get_sleep(iso)["nights"][0],
         "hrv": get_hrv(iso)["nights"][0],
         "training_readiness": get_training_readiness(iso)["days"][0],
         "yesterday": yesterday,
+        "body_battery_at_wake": today_summary,
+    }
+    brief = {
+        "date": iso,
+        **parts,
         "body_battery_at_wake": today_summary["body_battery_at_wake"],
     }
+    return brief, failed_parts(parts)

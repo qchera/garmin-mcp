@@ -1,17 +1,24 @@
-"""When the widget may ask Garmin (D11): one successful fetch a day, and few calls until then.
+"""When the widget may ask Garmin (D11): one or two briefs a day, and few calls until then.
 
 `Schedule` answers one question for each of the two things the widget asks for, the day's brief
 and the workout list: in how many seconds is it due (0: now, infinity: not today any more)?
 Requests, the timer and the refresh itself all go by these answers.
 
-- Brief: never again once the stored report is full. Before the night's sleep is there, a refresh
-  only probes for it (`PROBE_PAUSES`). A report with the sleep but without something else is
-  asked for again at most `len(RETRY_PAUSES)` times.
+- Brief: the first clean brief that makes the report full (`is_full`) sets the record's `full_at`;
+  one more clean brief `CONFIRM_SECONDS` later corrects a night that was not over yet, and sets
+  `finished`. Nothing is asked for a finished day.
+- Clean means that Garmin failed for no part. Any other brief is a failure for the schedule, even
+  if its other parts were worth storing: it neither finishes the day nor costs a retry.
+- Before the night's sleep is there, a refresh only probes for it (`PROBE_PAUSES`). A clean brief
+  with the sleep but without something else is followed by `len(RETRY_PAUSES)` more, then the day
+  is finished as it is.
 - Workout list: once after the day's report is stored, and once from `EVENING_LIST` on, unless
   today's workout is known by then.
 - Garmin failed: `FAILURE_PAUSES`, for the brief and the list separately. A rejected login or a
   rate limit stops both for `BACKOFF_SECONDS`.
-- At most `DAILY_CALLS` calls a day, with room kept for the evening list.
+- At most `DAILY_CALLS` calls a day, with room kept for the evening list. At `DAY_START` the
+  pauses and counters start anew; what was asked before it (only for requests that had nothing to
+  show) may take `NIGHT_CALLS` of them.
 
 What is done is read from the stored record, so a restart does not repeat it. Pauses, counters
 and the cap live in memory: a restart or a new day resets them. Not thread-safe: the widget calls
@@ -38,14 +45,17 @@ EVENING_LIST = time(22, 30)
 FAILURE_PAUSES = (30 * MINUTE, HOUR, 3 * HOUR)
 # The pause after the day's 1st, 2nd, ... probe that found no sleep.
 PROBE_PAUSES = (30 * MINUTE,) * 6 + (HOUR, 3 * HOUR)
-# From this probe on the brief is fetched even without sleep, until that succeeds once: a night
-# without the watch may still have a readiness score.
+# From this probe on the brief is fetched even without sleep, until a clean one succeeds: a night
+# without the watch may still have a readiness score. Not before DAY_START: the night is not over.
 FORCED_BRIEF_PROBE = 6
 # The pause before the 1st and the 2nd retry of a report that lacks something.
 RETRY_PAUSES = (30 * MINUTE, HOUR)
+# How long after the first full report the confirming brief is fetched.
+CONFIRM_SECONDS = 2 * HOUR
 BACKOFF_SECONDS = HOUR
 
 DAILY_CALLS = 30
+NIGHT_CALLS = 15  # of them before DAY_START; a normal day needs the other half
 PROBE_CALLS, BRIEF_CALLS, LIST_CALLS = 1, 5, 1
 
 LOGIN_REQUIRED = "login_required"
@@ -73,7 +83,7 @@ def is_complete(report: dict[str, Any]) -> bool:
 
 
 def is_full(report: dict[str, Any]) -> bool:
-    """Complete and with the body battery: nothing is left to ask for today."""
+    """Complete and with the body battery: no value the verdict needs is missing."""
     return is_complete(report) and report["body_battery"] is not None
 
 
@@ -126,13 +136,14 @@ class _Pause:
 
 @dataclass
 class _Day:
-    """What happened on one day."""
+    """What happened on one day, before 07:00 (`early`) or since then."""
 
     date: date
-    calls: int = 0
+    early: bool = False
+    calls: int = 0  # the whole date's
     probes: int = 0  # how many found no sleep
-    retries: int = 0  # how many briefs were asked for a report that lacks something
-    briefed: bool = False  # a brief was fetched
+    lacking: int = 0  # how many clean briefs left the report without something
+    briefed: bool = False  # a clean brief was fetched
     failure: str | None = None  # the error code, if the last attempt to get the report failed
     brief: _Pause = field(default_factory=_Pause)
     workouts: _Pause = field(default_factory=_Pause)
@@ -144,24 +155,32 @@ class Schedule:
         self._back_off: BackOff | None = None
 
     def day(self, now: float) -> _Day:
-        """Today's state, new on a new day."""
-        today = datetime.fromtimestamp(now).date()
-        if self._day.date != today:
-            self._day = _Day(today)
+        """Today's state, new on a new day and, but for the calls made, at 07:00."""
+        local = datetime.fromtimestamp(now)
+        today, early = local.date(), local.time() < DAY_START
+        if (self._day.date, self._day.early) != (today, early):
+            calls = self._day.calls if self._day.date == today else 0
+            self._day = _Day(today, early, calls)
         return self._day
 
     # --- when ---
 
     def brief_wait(self, now: float, record: Record | None) -> float:
         day = self.day(now)
-        if record is not None:
-            report = record["report"]
-            if is_full(report) or (has_sleep(report) and day.retries >= len(RETRY_PAUSES)):
-                return math.inf
-        # The most one attempt can take, next to the evening list.
-        if day.calls + PROBE_CALLS + BRIEF_CALLS + LIST_CALLS > DAILY_CALLS:
+        if record is not None and record["finished"]:
             return math.inf
-        return max(day.brief.left(now), self._back_off_left(now))
+        # The most one attempt can take, next to the evening list.
+        most = NIGHT_CALLS if day.early else DAILY_CALLS
+        if day.calls + PROBE_CALLS + BRIEF_CALLS + LIST_CALLS > most:
+            return math.inf
+        return max(day.brief.left(now), self._confirm_left(now, record), self._back_off_left(now))
+
+    @staticmethod
+    def _confirm_left(now: float, record: Record | None) -> float:
+        """Seconds until a clean brief is the confirming one; 0 also before the first full one."""
+        if record is None or record["full_at"] is None:
+            return 0
+        return _left(datetime.fromisoformat(record["full_at"]).timestamp(), CONFIRM_SECONDS, now)
 
     def list_wait(self, now: float, record: Record | None) -> float:
         """The list is stored with the day's report, so it is not asked for without one."""
@@ -210,18 +229,38 @@ class Schedule:
         call's outcome sets the pause, so that failures in a row are counted."""
         day = self.day(now)
         day.probes += 1
-        if day.probes >= FORCED_BRIEF_PROBE and not day.briefed:
+        if day.probes >= FORCED_BRIEF_PROBE and not day.briefed and not day.early:
             return True
         day.failure = None
         day.brief.start(now, _step(PROBE_PAUSES, day.probes))
         return False
 
-    def got_brief(self, now: float, *, retry: bool) -> None:
+    def got_brief(self, now: float, record: Record) -> Record:
+        """A clean brief is stored in `record`; returns the record with the day's progress."""
         day = self.day(now)
-        day.briefed = True
-        day.retries += retry
+        day.briefed, day.failure = True, None
+        if is_full(record["report"]):
+            day.brief.start(now, 0)
+            return self._got_full(now, record)
+        day.lacking += has_sleep(record["report"])
+        day.brief.start(now, _step(RETRY_PAUSES, max(day.lacking, 1)))
+        return {**record, "finished": day.lacking > len(RETRY_PAUSES)}
+
+    def _got_full(self, now: float, record: Record) -> Record:
+        """The first full report of the day, the confirming one, or one in between."""
+        if record["full_at"] is None:
+            full_at = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
+            return {**record, "full_at": full_at, "finished": False}
+        if self._confirm_left(now, record) == 0:
+            return {**record, "finished": True}
+        return record
+
+    def got_parts(self, now: float) -> None:
+        """Garmin failed for a part of the brief, but the others brought something new: tried
+        again as after a failure, though the report is not worse than it was."""
+        day = self.day(now)
         day.failure = None
-        day.brief.start(now, _step(RETRY_PAUSES, day.retries + 1))
+        day.brief.failed(now)
 
     def got_list(self, now: float) -> None:
         self.day(now).workouts.start(now, 0)
@@ -244,10 +283,13 @@ class Schedule:
             # owner made during this refresh is noticed an hour late.
             self._back_off = BackOff(code, now, auth.token_stamp())
 
-    def connector_answered(self, now: float, *, done: bool) -> None:
-        """The connector's brief came from Garmin: it answers again, so the pauses end. A report
-        that still lacks something is not asked for again right away."""
+    def connector_answered(self, now: float, record: Record, *, clean: bool) -> Record:
+        """The connector's brief came from Garmin: it answers again, so the pauses end. A clean
+        one with a full report counts like the widget's own; otherwise the widget does not ask
+        again right away. Returns the record with the day's progress."""
         day = self.day(now)
+        counts = clean and is_full(record["report"])
         self._back_off, day.failure = None, None
-        day.brief.start(now, 0 if done else RETRY_PAUSES[0])
+        day.brief.start(now, 0 if counts else RETRY_PAUSES[0])
         day.workouts.start(now, 0)
+        return self._got_full(now, record) if counts else record

@@ -191,7 +191,7 @@ SLEEP = {"total_min": 430, "score": 82, "deep_min": None, "light_min": None, "re
 
 def ok_unfinished(client, day, clock):
     """The answer with a full report but for the body battery, and then the time of its retry:
-    a full report with it is not asked for again that day."""
+    a full report with it is asked for again only once, two hours later."""
     day.battery = None
     body = ok(client)
     day.battery = 90
@@ -371,7 +371,7 @@ def test_without_a_report_dir_one_warning_and_memory_only(monkeypatch, caplog, d
     clock.forward(hours=4)
     day.down()
 
-    assert {**refreshed(client), "trained_today": False} == first
+    assert {**refreshed(client), "trained_today": False, "stale": False} == first
     warnings = [r for r in caplog.records if "GARMIN_REPORT_DIR" in r.getMessage()]
     assert len(warnings) == 1
 
@@ -910,10 +910,10 @@ def service(day, report_dir):
     return widget.Widget(CYCLE, reports.ReportStore(report_dir))
 
 
-def test_background_full_report_once_a_day(service, day, clock, report_dir):
+def test_background_full_report_is_confirmed_once(service, day, clock, report_dir):
     """Then the evening's workout list at 22:30, then 07:00."""
-    assert run_loop(service, clock, 2) == [13 * HOUR, 8.5 * HOUR]
-    assert (day.briefs(), day.lists()) == (1, 2)
+    assert run_loop(service, clock, 3) == [2 * HOUR, 11 * HOUR, 8.5 * HOUR]
+    assert (day.briefs(), day.lists()) == (2, 2)
     assert stored(report_dir)[TODAY]["last_workout"] == {"name": "A1", "date": "2026-01-13"}
 
 
@@ -954,8 +954,8 @@ def test_background_full_report_without_body_battery_is_retried(service, day, cl
     assert run_loop(service, clock, 1) == [30 * MINUTE]
 
     day.battery = 90
-    assert run_loop(service, clock, 1) == [12.5 * HOUR]
-    assert day.briefs() == 2
+    assert run_loop(service, clock, 2) == [2 * HOUR, 10.5 * HOUR]
+    assert day.briefs() == 3
 
 
 def test_background_failure_without_body_battery_is_retried_in_30_minutes(service, day, clock):
@@ -971,7 +971,7 @@ def test_background_waits_out_a_report_stored_by_someone_else(service, day, cloc
     asyncio.run(service.answer())
     clock.forward(hours=1)
 
-    assert run_loop(service, clock, 1) == [12 * HOUR]
+    assert run_loop(service, clock, 1) == [HOUR]  # until the confirming brief
     assert day.briefs() == 1
 
 
@@ -1372,20 +1372,22 @@ def test_connector_brief_out_of_the_cache_does_not_end_a_back_off(day, clock, re
         assert (day.briefs(), day.lists()) == (1, 1)
 
 
-@pytest.mark.parametrize("broken", ["get_daily_brief", "list_activities"])
+@pytest.mark.parametrize("broken", ["brief_and_failures", "list_activities"])
 def test_unexpected_error_serves_the_stored_report(client, day, clock, monkeypatch, caplog, broken):
     def fail(*args, **kwargs):
         raise RuntimeError(RAW_ERROR)
 
     first = ok_unfinished(client, day, clock)
     if broken == "list_activities":
-        first = refreshed(client)  # the day is done but for the evening list
+        refreshed(client)
+        clock.forward(hours=2)
+        first = refreshed(client)  # confirmed: the day is done but for the evening list
         clock.now = datetime(2026, 1, 15, 22, 30)
         first["trained_today"] = None
-    owner = widget.health if broken == "get_daily_brief" else widget.activities
+    owner = widget.health if broken == "brief_and_failures" else widget.activities
     monkeypatch.setattr(owner, broken, fail)
 
-    assert refreshed(client) == {**first, "stale": broken == "get_daily_brief"}
+    assert refreshed(client) == {**first, "stale": broken == "brief_and_failures"}
     own = [r for r in caplog.records if r.name == "garmin_mcp.widget"]
     assert any("RuntimeError" in r.getMessage() for r in own)
     assert all(RAW_ERROR not in r.getMessage() and not r.exc_info for r in own)
@@ -1395,7 +1397,7 @@ def test_unexpected_error_without_a_report_is_503(client, monkeypatch):
     def fail(*args):
         raise RuntimeError(RAW_ERROR)
 
-    monkeypatch.setattr(widget.health, "get_daily_brief", fail)
+    monkeypatch.setattr(widget.health, "brief_and_failures", fail)
 
     response = get(client)
 

@@ -254,7 +254,9 @@ function buildView(result, saved, now) {
   const waiting = verdict === WAITING;
   const trained = isToday && data.trained_today === true;
   const reason = waiting ? null : mainReason(data);
-  const yesterday = waiting ? yesterdayReport(data, isToday, now) : null;
+  // Without a readiness score there is no verdict, but today's other numbers may be there already.
+  const hasToday = isToday && reportMetrics(data, false).length > 0;
+  const yesterday = waiting && !hasToday ? yesterdayReport(data, isToday, now) : null;
   const shown = yesterday || (isToday ? data : null);
   const yesterdayScore = yesterday ? scoreText(yesterday) : null;
 
