@@ -16,10 +16,11 @@ const REFRESH_WAITING_MIN = 15;
 const MONTHS = ["січ", "лют", "бер", "кві", "тра", "чер", "лип", "сер", "вер", "жов", "лис", "гру"];
 const DASH = "—";
 
+// `level`: how many of the three scale segments are filled.
 const VERDICTS = {
-  hard: { words: "Можна важко", tiny: "важко", symbol: "flame.fill", tone: "hard" },
-  moderate: { words: "Помірно", tiny: "помірно", symbol: "figure.walk", tone: "moderate" },
-  easy: { words: "Легко або відпочинок", tiny: "легко", symbol: "leaf.fill", tone: "easy" },
+  hard: { level: 3, words: "Можна важко", tiny: "важко", symbol: "flame.fill", tone: "hard" },
+  moderate: { level: 2, words: "Помірно", tiny: "помірно", symbol: "figure.walk", tone: "moderate" },
+  easy: { level: 1, words: "Легко або відпочинок", tiny: "легко", symbol: "leaf.fill", tone: "easy" },
 };
 const WAITING = { words: "Чекаю на дані", tiny: "чекаю", symbol: "hourglass", tone: "neutral" };
 const TRAINED = { words: "Тренування зроблено", tiny: "зроблено", symbol: "checkmark.circle.fill", tone: "hard" };
@@ -37,6 +38,7 @@ const PROBLEMS = {
   server: { title: "Сервер не відповідає", hint: "Спробую пізніше", note: "Збій сервера", symbol: "exclamationmark.triangle.fill", retrySoon: true },
   network: { title: "Немає зв’язку", hint: "Спробую пізніше", note: "Немає зв’язку", symbol: "wifi.slash", retrySoon: true },
 };
+const LOWERED_SYMBOL = "exclamationmark.circle.fill";
 const STALE_NOTE = "Збій Garmin";
 
 function toNumber(value) {
@@ -91,6 +93,25 @@ function formatDuration(minutes) {
 function formatNumber(value) {
   const number = toNumber(value);
   return number === null ? DASH : String(Math.round(number));
+}
+
+// 12345 -> "12 345"
+function formatSteps(value) {
+  return formatNumber(value).replace(/\B(?=(\d{3})+$)/g, "\u00A0");
+}
+
+// Duration and Garmin's sleep score: "7 год 20 хв · 82"
+function formatSleep(sleep) {
+  const { total_min: total, score } = sleep || {};
+  if (toNumber(total) === null || toNumber(score) === null) return formatDuration(total);
+  return `${formatDuration(total)} · ${formatNumber(score)}`;
+}
+
+// Whole hours, as in the Garmin app; a started hour is never shown as zero.
+function formatRecovery(minutes) {
+  const total = toNumber(minutes);
+  if (total === null) return DASH;
+  return total <= 0 ? "повне" : `${Math.max(1, Math.round(total / 60))} год`;
 }
 
 function formatHrv(hrv) {
@@ -168,19 +189,41 @@ function readResponse(status, body) {
   return { problem: "server" };
 }
 
-function reportScore(report) {
-  return toNumber((report.readiness || {}).score);
+// The readiness score as text, or null.
+function scoreText(report) {
+  const { score } = report.readiness || {};
+  return toNumber(score) === null ? null : formatNumber(score);
 }
 
-// Label and value pairs; empty when the report has no number at all.
-function reportMetrics(report) {
+// What the verdict is based on; empty when the report has no number at all.
+// `code` is the one the server uses in `reasons`: a metric from there is marked as `lowered`.
+function reportMetrics(report, isYesterday) {
+  const reasons = !isYesterday && Array.isArray(report.reasons) ? report.reasons : [];
   const metrics = [
-    ["Готовність", formatNumber(reportScore(report))],
-    ["Сон", formatDuration((report.sleep || {}).total_min)],
-    ["HRV", formatHrv(report.hrv)],
-    ["Body Battery", formatNumber(report.body_battery)],
+    { code: "readiness", label: "Готовність", value: scoreText(report) || DASH },
+    { code: "sleep", label: "Сон", value: formatSleep(report.sleep) },
+    { code: "hrv", label: "HRV", value: formatHrv(report.hrv) },
+    { code: "body_battery", label: "Body Battery", value: formatNumber(report.body_battery) },
   ];
-  return metrics.some(([, value]) => value !== DASH) ? metrics : [];
+  // Yesterday's recovery time is outdated.
+  if (!isYesterday) metrics.push({ code: "recovery", label: "Відновлення", value: formatRecovery(report.recovery_min) });
+  if (metrics.every(({ value }) => value === DASH)) return [];
+  return metrics.map((metric) => ({ ...metric, lowered: reasons.includes(metric.code) }));
+}
+
+// Numbers that do not affect the verdict; unknown ones are left out.
+// `dayBefore`: yesterday's totals, only from a report for today.
+function reportExtras(report, dayBefore) {
+  const sleep = report.sleep || {};
+  const { steps, avg_stress: stress } = dayBefore || {};
+  return [
+    { label: "Глибокий сон", value: formatDuration(sleep.deep_min) },
+    { label: "REM-сон", value: formatDuration(sleep.rem_min) },
+    { label: "Легкий сон", value: formatDuration(sleep.light_min) },
+    { label: "Пульс спокою", value: formatNumber(report.resting_hr) },
+    { label: "Стрес учора", value: formatNumber(stress) },
+    { label: "Кроки вчора", value: formatSteps(steps) },
+  ].filter(({ value }) => value !== DASH);
 }
 
 // Yesterday's numbers for a day without a verdict yet: the server's `previous`, or the phone's
@@ -188,7 +231,7 @@ function reportMetrics(report) {
 function yesterdayReport(data, isToday, now) {
   const report = isToday ? data.previous : data;
   if (!isWidgetData(report) || report.date !== previousDay(now)) return null;
-  return reportMetrics(report).length > 0 ? report : null;
+  return reportMetrics(report, true).length > 0 ? report : null;
 }
 
 // Decides what to show. `result` is { data } or { problem }; `saved` is the last good response.
@@ -211,8 +254,11 @@ function buildView(result, saved, now) {
   const waiting = verdict === WAITING;
   const trained = isToday && data.trained_today === true;
   const reason = waiting ? null : mainReason(data);
-  const yesterday = waiting ? yesterdayReport(data, isToday, now) : null;
-  const yesterdayScore = yesterday && reportScore(yesterday) !== null ? formatNumber(reportScore(yesterday)) : null;
+  // Without a readiness score there is no verdict, but today's other numbers may be there already.
+  const hasToday = isToday && reportMetrics(data, false).length > 0;
+  const yesterday = waiting && !hasToday ? yesterdayReport(data, isToday, now) : null;
+  const shown = yesterday || (isToday ? data : null);
+  const yesterdayScore = yesterday ? scoreText(yesterday) : null;
 
   // When the shown data was received: a time for today, otherwise a date.
   const received = parseTimestamp(data.generated_at);
@@ -227,12 +273,17 @@ function buildView(result, saved, now) {
     trained,
     headline: trained ? TRAINED : verdict,
     verdict,
-    detail: trained ? [verdict.words, reason].filter(Boolean).join(" · ") : reason,
-    score: isToday && !yesterday && reportScore(data) !== null ? formatNumber(reportScore(data)) : null,
+    level: waiting ? null : verdict.level,
+    // For the Lock Screen; medium and large mark the metrics instead.
+    reason,
+    // A finished workout with no numbers at all: say why there are none.
+    waitingLine: trained && waiting && yesterday === null ? verdict.words : null,
+    score: isToday && !yesterday ? scoreText(data) : null,
     // For widgets without room for the metrics column.
     yesterdayLine: yesterdayScore === null ? null : trained ? `${verdict.words} · вчора ${yesterdayScore}` : `Вчора · готовність ${yesterdayScore}`,
     metricsTitle: yesterday ? "Вчора" : null,
-    metrics: yesterday ? reportMetrics(yesterday) : isToday ? reportMetrics(data) : [],
+    metrics: shown ? reportMetrics(shown, yesterday !== null) : [],
+    extras: shown ? reportExtras(shown, isToday ? data.yesterday : null) : [],
     nextLabel: trained ? "Наступного разу" : "Наступне",
     next: toText(data.next_workout),
     asOf,
@@ -332,8 +383,8 @@ async function loadView() {
 // Layout.
 // ---------------------------------------------------------------------------
 
-function color(light, dark) {
-  return Color.dynamic(new Color(light), new Color(dark));
+function color(light, dark, alpha = 1) {
+  return Color.dynamic(new Color(light, alpha), new Color(dark, alpha));
 }
 
 function palette() {
@@ -346,6 +397,7 @@ function palette() {
     moderate: color("#A34A00", "#FFB340"),
     easy: color("#0A5FC2", "#6CB4FF"),
     neutral: color("#66666B", "#A1A1A8"),
+    dim: color("#66666B", "#A1A1A8", 0.3),
   };
 }
 
@@ -375,6 +427,38 @@ function addRow(parent) {
   return row;
 }
 
+function addColumn(parent) {
+  const column = parent.addStack();
+  column.layoutVertically();
+  return column;
+}
+
+// Stretches a column to all the width its neighbours leave; a spacer beside it would take half.
+function stretch(column) {
+  addRow(column).addSpacer();
+}
+
+// A coloured block; without a width it takes all the room there is.
+function addBar(parent, width, height, tint) {
+  const bar = parent.addStack();
+  bar.size = new Size(width, height);
+  bar.backgroundColor = tint;
+  bar.cornerRadius = height / 2;
+  bar.addSpacer();
+}
+
+// Three segments: hard fills all, moderate two, easy one. Filled and dim ones differ in
+// brightness, so it also reads on the Lock Screen (`colors` is left out there).
+function addScale(parent, view, colors, width, height) {
+  const filled = colors ? colors[view.verdict.tone] : new Color("#FFFFFF");
+  const dim = colors ? colors.dim : new Color("#FFFFFF", 0.3);
+  const row = addRow(parent);
+  for (let segment = 1; segment <= 3; segment += 1) {
+    if (segment > 1) row.addSpacer(3);
+    addBar(row, width, height, segment <= view.level ? filled : dim);
+  }
+}
+
 function addNext(parent, view, colors, size, lines, scale = 0.75) {
   addLine(parent, view.nextLabel, Font.systemFont(11), colors.secondary);
   addLine(parent, view.next || "Невідомо", Font.semiboldSystemFont(size), view.next ? colors.primary : colors.secondary, lines, scale);
@@ -389,20 +473,37 @@ function addFooter(parent, view, colors) {
   addLine(row, view.note || view.footer, Font.systemFont(10), view.note ? colors.attention : colors.secondary, 1, 0.7);
 }
 
-// `rowGap: null` makes the gaps flexible, so the rows spread over the height of the parent.
-function addMetrics(parent, view, colors, { labelSize = 11, valueSize = 12, titleGap = 5, rowGap = 6 } = {}) {
-  if (view.metricsTitle) {
-    addLine(parent, view.metricsTitle, Font.semiboldSystemFont(11), colors.secondary);
-    parent.addSpacer(titleGap);
-  }
-  view.metrics.forEach(([label, value], index) => {
-    if (index > 0) parent.addSpacer(rowGap);
+// The gaps are flexible, so the rows spread over the height of the parent.
+function addMetrics(parent, view, colors, valueSize) {
+  view.metrics.forEach(({ label, value, lowered }, index) => {
+    if (index > 0) parent.addSpacer();
     const row = addRow(parent);
-    addLine(row, label, Font.systemFont(labelSize), colors.secondary);
+    addLine(row, label, Font.systemFont(12), colors.secondary);
     row.addSpacer(6);
     row.addSpacer();
-    addLine(row, value, Font.semiboldSystemFont(valueSize), colors.primary, 1, 0.7);
+    if (lowered) {
+      addSymbol(row, LOWERED_SYMBOL, 11, colors.attention);
+      row.addSpacer(3);
+    }
+    addLine(row, value, Font.semiboldSystemFont(valueSize), lowered ? colors.attention : colors.primary, 1, 0.65);
   });
+}
+
+// Label over value, in rows of equal columns.
+function addExtras(parent, view, colors) {
+  const perRow = view.extras.length === 4 ? 2 : 3;
+  for (let start = 0; start < view.extras.length; start += perRow) {
+    if (start > 0) parent.addSpacer(3);
+    const row = parent.addStack();
+    row.layoutHorizontally();
+    view.extras.slice(start, start + perRow).forEach(({ label, value }, index) => {
+      if (index > 0) row.addSpacer(8);
+      const cell = addColumn(row);
+      addLine(cell, label, Font.systemFont(11), colors.secondary);
+      addLine(cell, value, Font.semiboldSystemFont(13), colors.primary, 1, 0.7);
+      stretch(cell);
+    });
+  }
 }
 
 function layoutMessage(widget, view, colors) {
@@ -416,79 +517,121 @@ function layoutMessage(widget, view, colors) {
 
 function layoutSmall(widget, view, colors) {
   const header = addRow(widget);
-  addSymbol(header, view.headline.symbol, 18, colors[view.headline.tone]);
+  addSymbol(header, view.headline.symbol, 22, colors[view.headline.tone]);
   header.addSpacer();
   if (view.score !== null) {
     addLine(header, "Готовність", Font.systemFont(11), colors.secondary);
     header.addSpacer(4);
     addLine(header, view.score, Font.semiboldRoundedSystemFont(17), colors.primary);
   }
-  widget.addSpacer(5);
-  addLine(widget, view.headline.words, Font.semiboldSystemFont(16), colors[view.headline.tone], 2);
-  const detail = view.yesterdayLine || view.detail;
-  if (detail) addLine(widget, detail, Font.systemFont(11), colors.secondary, 1, 0.7);
+  widget.addSpacer(4);
+  if (view.level !== null) {
+    addScale(widget, view, colors, 0, 6);
+    widget.addSpacer(3);
+  }
+  addLine(widget, view.headline.words, Font.semiboldSystemFont(16), colors[view.headline.tone], 2, 0.6);
+  const line = view.yesterdayLine || view.waitingLine;
+  if (line) addLine(widget, line, Font.systemFont(11), colors.secondary, 1, 0.7);
   widget.addSpacer();
-  addNext(widget, view, colors, 16, 1);
+  addNext(widget, view, colors, 16, 2, 0.6);
   widget.addSpacer(4);
   addFooter(widget, view, colors);
 }
 
-function addHeadline(parent, view, colors, scale = 0.8) {
+function addHeadline(parent, view, colors, size, scale) {
   const row = addRow(parent);
-  addSymbol(row, view.headline.symbol, 18, colors[view.headline.tone]);
-  row.addSpacer(6);
-  addLine(row, view.headline.words, Font.semiboldSystemFont(17), colors[view.headline.tone], 2, scale);
-  if (view.detail) {
-    parent.addSpacer(2);
-    addLine(parent, view.detail, Font.systemFont(12), colors.secondary, 2);
+  addSymbol(row, view.headline.symbol, 24, colors[view.headline.tone]);
+  if (view.level !== null) {
+    row.addSpacer(8);
+    addScale(row, view, colors, 18, 7);
   }
+  parent.addSpacer(3);
+  addLine(parent, view.headline.words, Font.semiboldSystemFont(size), colors[view.headline.tone], 2, scale);
+  if (view.waitingLine) addLine(parent, view.waitingLine, Font.systemFont(12), colors.secondary);
 }
 
 function layoutMedium(widget, view, colors) {
   const body = widget.addStack();
   body.layoutHorizontally();
-  const left = body.addStack();
-  left.layoutVertically();
+  const left = addColumn(body);
   // The text may shrink more than elsewhere: two-line texts must fit the height of the smallest iPhones.
-  addHeadline(left, view, colors, 0.5);
+  addHeadline(left, view, colors, 16, 0.6);
   left.addSpacer();
-  // Stretches the column to all the width the metrics leave; a spacer beside it would take half.
-  addRow(left).addSpacer();
-  addNext(left, view, colors, 17, 2, 0.5);
+  stretch(left);
+  addNext(left, view, colors, 17, 3, 0.6);
   if (view.metrics.length > 0) {
     body.addSpacer(12);
-    const right = body.addStack();
-    right.layoutVertically();
+    const right = addColumn(body);
     right.size = new Size(154, 0);
-    addMetrics(right, view, colors, { labelSize: 12, valueSize: 15, titleGap: 2, rowGap: null });
+    if (view.metricsTitle) {
+      addLine(right, view.metricsTitle, Font.semiboldSystemFont(11), colors.secondary);
+      right.addSpacer(2);
+    }
+    addMetrics(right, view, colors, 14);
   }
   widget.addSpacer(6);
   addFooter(widget, view, colors);
 }
 
-// Same blocks as medium, one under another.
+// The verdict and the next workout on top, then what the verdict is based on, then the rest.
 function layoutLarge(widget, view, colors) {
-  addHeadline(widget, view, colors);
-  widget.addSpacer(20);
-  addNext(widget, view, colors, 22, 2);
-  widget.addSpacer(20);
-  addMetrics(widget, view, colors);
-  widget.addSpacer();
+  const top = widget.addStack();
+  top.layoutHorizontally();
+  const left = addColumn(top);
+  addHeadline(left, view, colors, 18, 0.7);
+  stretch(left);
+  top.addSpacer(12);
+  const right = addColumn(top);
+  right.size = new Size(92, 0);
+  addNext(right, view, colors, 22, 4, 0.5);
+
+  if (view.metrics.length > 0) {
+    addDivider(widget, colors);
+    const title = addRow(widget);
+    addLine(title, view.metricsTitle || (view.waiting ? "Сьогодні" : `Вердикт дня: ${view.verdict.tiny}`), Font.semiboldSystemFont(12), colors.primary);
+    title.addSpacer();
+    if (view.metrics.some(({ lowered }) => lowered)) {
+      addSymbol(title, LOWERED_SYMBOL, 10, colors.attention);
+      title.addSpacer(3);
+      addLine(title, "знизило рівень", Font.systemFont(11), colors.attention);
+    }
+    widget.addSpacer(2);
+    addMetrics(widget, view, colors, view.extras.length > 0 ? 14 : 17);
+  }
+  if (view.extras.length > 0) {
+    addDivider(widget, colors);
+    addLine(widget, view.metricsTitle ? "Додатково за вчора" : "Додатково, без впливу на вердикт", Font.semiboldSystemFont(12), colors.primary);
+    widget.addSpacer(2);
+    addExtras(widget, view, colors);
+  }
+  if (view.metrics.length > 0) widget.addSpacer(4);
+  else widget.addSpacer();
   addFooter(widget, view, colors);
+}
+
+function addDivider(parent, colors) {
+  parent.addSpacer(4);
+  addBar(parent, 0, 1, colors.dim);
+  parent.addSpacer(4);
 }
 
 function layoutRectangular(widget, view) {
   const isMessage = view.kind === "message";
   const header = addRow(widget);
-  addSymbol(header, isMessage ? view.symbol : view.headline.symbol, 13);
+  addSymbol(header, isMessage ? view.symbol : view.headline.symbol, 16);
   header.addSpacer(4);
   addLine(header, isMessage ? view.title : view.headline.words, Font.semiboldSystemFont(14), null, 1, 0.7);
   if (isMessage) {
     addLine(widget, view.hint, Font.systemFont(12), null, 2);
     return;
   }
+  if (view.level !== null) {
+    widget.addSpacer(2);
+    addScale(widget, view, null, 0, 5);
+    widget.addSpacer(2);
+  }
   const score = view.score === null ? null : `Готовність ${view.score}`;
-  const second = view.note || view.yesterdayLine || [score, view.trained ? view.verdict.words : view.detail].filter(Boolean).join(" · ");
+  const second = view.note || view.yesterdayLine || [score, view.trained ? view.verdict.words : view.reason].filter(Boolean).join(" · ");
   if (second) addLine(widget, second, Font.systemFont(12), null, 1, 0.65);
   addLine(widget, `${view.nextLabel}: ${view.next || "невідомо"}`, Font.mediumSystemFont(13), null, 1, 0.75);
 }
@@ -506,10 +649,13 @@ function layoutCircular(widget, view) {
     center((row) => addSymbol(row, view.symbol, 20));
     if (view.tiny) center((row) => addLine(row, view.tiny, Font.mediumSystemFont(10), null, 1, 0.7));
   } else {
-    const bottom = view.actionTiny || (view.note ? view.asOf : view.headline.tiny);
-    center((row) => addSymbol(row, view.actionTiny ? view.noteSymbol : view.headline.symbol, 13));
+    // No room for everything: the scale replaces the word, and a problem to fix replaces the scale.
+    const scale = view.level !== null && !view.actionTiny;
+    const bottom = view.actionTiny || (view.note ? view.asOf : scale ? null : view.headline.tiny);
+    center((row) => addSymbol(row, view.actionTiny ? view.noteSymbol : view.headline.symbol, bottom ? 13 : 17));
     if (view.score !== null) center((row) => addLine(row, view.score, Font.semiboldRoundedSystemFont(20)));
-    center((row) => addLine(row, bottom, Font.mediumSystemFont(10), null, 1, 0.7));
+    if (scale) center((row) => addScale(row, view, null, 11, 5));
+    if (bottom) center((row) => addLine(row, bottom, Font.mediumSystemFont(10), null, 1, 0.7));
   }
   widget.addSpacer();
 }
