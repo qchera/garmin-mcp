@@ -37,10 +37,15 @@ from garmin_mcp.schedule import DAILY_CALLS, Schedule
 
 SYNCED = {"score": 80, "sleep_min": 430, "hrv": 70, "battery": 90}
 NOT_SYNCED = dict.fromkeys(SYNCED)
+PROBE = ["get_sleep_data"]
+LIST = ["get_activities_by_date"]
 
 
 def at(hour, minute=0):
     return datetime(2026, 1, 15, hour, minute)
+
+
+SYNC = at(8)
 
 
 def set_data(day, values):
@@ -90,13 +95,6 @@ def calls_at(service, day, clock, minutes):
             seen.append((clock.now.strftime("%H:%M"), new))
         clock.forward(minutes=1)
     return seen
-
-
-PROBE = ["get_sleep_data"]
-LIST = ["get_activities_by_date"]
-
-
-SYNC = at(8)
 
 
 # --- the simulated day ----------------------------------------------------------------------
@@ -422,8 +420,7 @@ def test_todays_workout_shows_from_the_evening_list(done, day, clock):
 
 def test_the_timer_wakes_for_the_evening_list(done, day, clock):
     assert run_loop(done, clock, 2) == [4.5 * HOUR, 8.5 * HOUR]
-    assert day.garmin.calls == [c for c in day.garmin.calls if c[0] == LIST[0]]
-    assert day.lists() == 1
+    assert [call[0] for call in day.garmin.calls] == LIST
 
 
 def test_no_evening_list_when_todays_workout_is_known(service, day, clock):

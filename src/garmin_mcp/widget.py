@@ -7,8 +7,9 @@ the timer `keep_fresh`) when `schedule.Schedule` says something is due, and stor
 brief fetched through the connector (`record_brief`). All store through `_store_brief`. Contract
 and rules: docs/journal/feat-ios-widget.md.
 
-Garmin is reached only through the tools (`get_sleep`, `get_daily_brief`, `list_activities`), so the D7
-cache applies. Logs carry exception classes and error codes, never Garmin's text or health values.
+Garmin is reached only through the tools (`get_sleep`, `get_daily_brief`, `list_activities`), so
+the D7 cache applies. Logs carry exception classes and error codes, never Garmin's text or health
+values.
 `_now` is the wall clock; tests replace it together with `dates.today`.
 """
 
@@ -35,6 +36,7 @@ from garmin_mcp.schedule import (
     RATE_LIMITED,
     UNAVAILABLE,
     Schedule,
+    has_sleep,
     is_complete,
     is_day,
     is_full,
@@ -174,9 +176,9 @@ def build_report(brief: dict[str, Any], kept: dict[str, Any] | None = None) -> d
 
     A part Garmin failed for keeps, as a whole, its values in `kept`, the same day's stored
     report, and then also its `generated_at`: the report is only as new as its oldest part.
-    Yesterday's summary is not about the day, so it keeps just its values. A missing body battery keeps just its value: the wake-up
-    value does not change during the day, and the brief does not say whether it is missing or
-    Garmin failed.
+    Yesterday's summary is not about the day, so it keeps just its values. A missing body battery
+    keeps just its value: the wake-up value does not change during the day, and the brief does
+    not say whether it is missing or Garmin failed.
     """
     generated_at = _timestamp()
     readiness, sleep, hrv = brief["training_readiness"], brief["sleep"], brief["hrv"]
@@ -377,7 +379,7 @@ class Widget:
     def _refresh_brief(self, today: date, record: Record | None) -> None:
         """The day's brief; before the night's sleep is there, one call to see whether it is."""
         day = today.isoformat()
-        retry = record is not None and record["report"]["sleep"]["total_min"] is not None
+        retry = record is not None and has_sleep(record["report"])
         calls = BRIEF_CALLS
         if not retry:
             self._spend(PROBE_CALLS)

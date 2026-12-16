@@ -189,8 +189,10 @@ function readResponse(status, body) {
   return { problem: "server" };
 }
 
-function reportScore(report) {
-  return toNumber((report.readiness || {}).score);
+// The readiness score as text, or null.
+function scoreText(report) {
+  const { score } = report.readiness || {};
+  return toNumber(score) === null ? null : formatNumber(score);
 }
 
 // What the verdict is based on; empty when the report has no number at all.
@@ -198,7 +200,7 @@ function reportScore(report) {
 function reportMetrics(report, isYesterday) {
   const reasons = !isYesterday && Array.isArray(report.reasons) ? report.reasons : [];
   const metrics = [
-    { code: "readiness", label: "Готовність", value: formatNumber(reportScore(report)) },
+    { code: "readiness", label: "Готовність", value: scoreText(report) || DASH },
     { code: "sleep", label: "Сон", value: formatSleep(report.sleep) },
     { code: "hrv", label: "HRV", value: formatHrv(report.hrv) },
     { code: "body_battery", label: "Body Battery", value: formatNumber(report.body_battery) },
@@ -254,7 +256,7 @@ function buildView(result, saved, now) {
   const reason = waiting ? null : mainReason(data);
   const yesterday = waiting ? yesterdayReport(data, isToday, now) : null;
   const shown = yesterday || (isToday ? data : null);
-  const yesterdayScore = yesterday && reportScore(yesterday) !== null ? formatNumber(reportScore(yesterday)) : null;
+  const yesterdayScore = yesterday ? scoreText(yesterday) : null;
 
   // When the shown data was received: a time for today, otherwise a date.
   const received = parseTimestamp(data.generated_at);
@@ -274,7 +276,7 @@ function buildView(result, saved, now) {
     reason,
     // A finished workout with no numbers at all: say why there are none.
     waitingLine: trained && waiting && yesterday === null ? verdict.words : null,
-    score: isToday && !yesterday && reportScore(data) !== null ? formatNumber(reportScore(data)) : null,
+    score: isToday && !yesterday ? scoreText(data) : null,
     // For widgets without room for the metrics column.
     yesterdayLine: yesterdayScore === null ? null : trained ? `${verdict.words} · вчора ${yesterdayScore}` : `Вчора · готовність ${yesterdayScore}`,
     metricsTitle: yesterday ? "Вчора" : null,
@@ -423,6 +425,17 @@ function addRow(parent) {
   return row;
 }
 
+function addColumn(parent) {
+  const column = parent.addStack();
+  column.layoutVertically();
+  return column;
+}
+
+// Stretches a column to all the width its neighbours leave; a spacer beside it would take half.
+function stretch(column) {
+  addRow(column).addSpacer();
+}
+
 // A coloured block; without a width it takes all the room there is.
 function addBar(parent, width, height, tint) {
   const bar = parent.addStack();
@@ -483,11 +496,10 @@ function addExtras(parent, view, colors) {
     row.layoutHorizontally();
     view.extras.slice(start, start + perRow).forEach(({ label, value }, index) => {
       if (index > 0) row.addSpacer(8);
-      const cell = row.addStack();
-      cell.layoutVertically();
+      const cell = addColumn(row);
       addLine(cell, label, Font.systemFont(11), colors.secondary);
       addLine(cell, value, Font.semiboldSystemFont(13), colors.primary, 1, 0.7);
-      addRow(cell).addSpacer();
+      stretch(cell);
     });
   }
 }
@@ -536,16 +548,10 @@ function addHeadline(parent, view, colors, size, scale) {
   if (view.waitingLine) addLine(parent, view.waitingLine, Font.systemFont(12), colors.secondary);
 }
 
-// Stretches a column to all the width its neighbours leave; a spacer beside it would take half.
-function stretch(column) {
-  addRow(column).addSpacer();
-}
-
 function layoutMedium(widget, view, colors) {
   const body = widget.addStack();
   body.layoutHorizontally();
-  const left = body.addStack();
-  left.layoutVertically();
+  const left = addColumn(body);
   // The text may shrink more than elsewhere: two-line texts must fit the height of the smallest iPhones.
   addHeadline(left, view, colors, 16, 0.6);
   left.addSpacer();
@@ -553,8 +559,7 @@ function layoutMedium(widget, view, colors) {
   addNext(left, view, colors, 17, 3, 0.6);
   if (view.metrics.length > 0) {
     body.addSpacer(12);
-    const right = body.addStack();
-    right.layoutVertically();
+    const right = addColumn(body);
     right.size = new Size(154, 0);
     if (view.metricsTitle) {
       addLine(right, view.metricsTitle, Font.semiboldSystemFont(11), colors.secondary);
@@ -570,13 +575,11 @@ function layoutMedium(widget, view, colors) {
 function layoutLarge(widget, view, colors) {
   const top = widget.addStack();
   top.layoutHorizontally();
-  const left = top.addStack();
-  left.layoutVertically();
+  const left = addColumn(top);
   addHeadline(left, view, colors, 18, 0.7);
   stretch(left);
   top.addSpacer(12);
-  const right = top.addStack();
-  right.layoutVertically();
+  const right = addColumn(top);
   right.size = new Size(92, 0);
   addNext(right, view, colors, 22, 4, 0.5);
 

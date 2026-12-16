@@ -57,6 +57,12 @@ def _step(pauses: Sequence[float], count: int) -> float:
     return pauses[min(count, len(pauses)) - 1]
 
 
+def _left(since: float, seconds: float, now: float) -> float:
+    """What is left of a pause; nothing when the clock was set back to before it."""
+    passed = now - since
+    return seconds - passed if 0 <= passed < seconds else 0
+
+
 def is_complete(report: dict[str, Any]) -> bool:
     """Readiness score, sleep and HRV are all there."""
     return None not in (
@@ -71,12 +77,8 @@ def is_full(report: dict[str, Any]) -> bool:
     return is_complete(report) and report["body_battery"] is not None
 
 
-def _has_sleep(report: dict[str, Any] | None) -> bool:
-    return report is not None and report["sleep"]["total_min"] is not None
-
-
-def _report(record: Record | None) -> dict[str, Any] | None:
-    return record and record["report"]
+def has_sleep(report: dict[str, Any]) -> bool:
+    return report["sleep"]["total_min"] is not None
 
 
 def is_day(now: float) -> bool:
@@ -112,8 +114,7 @@ class _Pause:
     failures: int = 0
 
     def left(self, now: float) -> float:
-        passed = now - self.since
-        return self.seconds - passed if 0 <= passed < self.seconds else 0
+        return _left(self.since, self.seconds, now)
 
     def start(self, now: float, seconds: float) -> None:
         self.since, self.seconds, self.failures = now, seconds, 0
@@ -151,11 +152,11 @@ class Schedule:
     # --- when ---
 
     def brief_wait(self, now: float, record: Record | None) -> float:
-        day, report = self.day(now), _report(record)
-        if report is not None and is_full(report):
-            return math.inf
-        if _has_sleep(report) and day.retries >= len(RETRY_PAUSES):
-            return math.inf
+        day = self.day(now)
+        if record is not None:
+            report = record["report"]
+            if is_full(report) or (has_sleep(report) and day.retries >= len(RETRY_PAUSES)):
+                return math.inf
         # The most one attempt can take, next to the evening list.
         if day.calls + PROBE_CALLS + BRIEF_CALLS + LIST_CALLS > DAILY_CALLS:
             return math.inf
@@ -195,8 +196,7 @@ class Schedule:
         held = self._back_off
         if held is None or (held.code == LOGIN_REQUIRED and auth.token_stamp() != held.tokens):
             return 0
-        passed = now - held.since
-        return BACKOFF_SECONDS - passed if 0 <= passed < BACKOFF_SECONDS else 0
+        return _left(held.since, BACKOFF_SECONDS, now)
 
     # --- what happened ---
 

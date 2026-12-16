@@ -1113,11 +1113,8 @@ def test_nothing_stored_for_today_waits_only_until_the_deadline(
 
     if yesterday:
         body = response.json()
-        assert (body["stale"], body["verdict"], body["generated_at"]) == (
-            False,
-            None,
-            None,
-        )  # not a failure
+        assert body["stale"] is False  # not a failure
+        assert (body["verdict"], body["generated_at"]) == (None, None)
         assert (body["previous"]["date"], body["next_workout"]) == (YESTERDAY, "B1")
     else:
         assert (response.status_code, response.json()) == (503, {"error": "unavailable"})
